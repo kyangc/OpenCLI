@@ -23,6 +23,7 @@ import {
 import type { IPage } from './types.js';
 import { pathToFileURL } from 'node:url';
 import * as crypto from 'node:crypto';
+import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -36,6 +37,7 @@ import { acquireSiteSlot, clearDaemonRunContext, generateRunId, isUnknownOutcome
 import { emitHook, type HookContext } from './hooks.js';
 import { log } from './logger.js';
 import { ObservationSession, exportObservationSession, type ObservationExportResult, type ObservationExportStatus } from './observation/index.js';
+import { getUserClisDir as getConfiguredUserClisDir } from './config-paths.js';
 import { resolveAdapterSourcePath } from './adapter-source.js';
 import { BrowserOperation } from './browser/operation.js';
 
@@ -48,7 +50,7 @@ export const executionHooks = {
 };
 
 function getUserClisDir(): string {
-  const base = process.env.OPENCLI_USER_CLIS_DIR || path.join(os.homedir(), '.opencli', 'clis');
+  const base = process.env.OPENCLI_USER_CLIS_DIR || getConfiguredUserClisDir();
   return path.resolve(base) + path.sep;
 }
 

@@ -17,16 +17,17 @@ import { type CliCommand, type InternalCliCommand, Strategy, getRegistry, regist
 import { getErrorMessage } from './errors.js';
 import { log } from './logger.js';
 import type { ManifestEntry } from './manifest-types.js';
+import { getOpenCliConfigDir, getPluginsDir, getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { linkHostOpencli, resolveHostOpencliRoot } from './plugin-runtime.js';
 import { PKG_VERSION } from './version.js';
 
-/** User runtime directory: ~/.opencli */
-export const USER_OPENCLI_DIR = path.join(os.homedir(), '.opencli');
-/** User CLIs directory: ~/.opencli/clis */
-export const USER_CLIS_DIR = path.join(USER_OPENCLI_DIR, 'clis');
-/** Plugins directory: ~/.opencli/plugins/ */
-export const PLUGINS_DIR = path.join(USER_OPENCLI_DIR, 'plugins');
+/** User runtime directory: $OPENCLI_CONFIG_DIR or ~/.opencli */
+export const USER_OPENCLI_DIR = getOpenCliConfigDir();
+/** User CLIs directory: $OPENCLI_CONFIG_DIR/clis or ~/.opencli/clis */
+export const USER_CLIS_DIR = getUserClisDir();
+/** Plugins directory: $OPENCLI_CONFIG_DIR/plugins or ~/.opencli/plugins/ */
+export const PLUGINS_DIR = getPluginsDir();
 /** Matches files that register commands via cli() or lifecycle hooks */
 const PLUGIN_MODULE_PATTERN = /\b(?:cli|registerSiteAuthCommands|onStartup|onBeforeExecute|onAfterExecute)\s*\(/;
 const EAGER_HOOK_PATTERN = /\b(?:onStartup|onBeforeExecute|onAfterExecute)\s*\(/;
@@ -64,7 +65,7 @@ const PACKAGE_ROOT = findPackageRoot(fileURLToPath(import.meta.url));
  * (e.g. `@jackwener/opencli/registry`, `@jackwener/opencli/errors`) and
  * Node.js resolves them through this symlink.
  */
-export async function ensureUserCliCompatShims(baseDir: string = USER_OPENCLI_DIR): Promise<void> {
+export async function ensureUserCliCompatShims(baseDir: string = getOpenCliConfigDir()): Promise<void> {
   await fs.promises.mkdir(baseDir, { recursive: true });
 
   // package.json for ESM resolution in ~/.opencli/
@@ -106,7 +107,7 @@ export async function ensureUserCliCompatShims(baseDir: string = USER_OPENCLI_DI
  * Built-in adapters are loaded directly from the installed package.
  */
 export async function ensureUserAdapters(): Promise<void> {
-  await fs.promises.mkdir(USER_CLIS_DIR, { recursive: true });
+  await fs.promises.mkdir(getUserClisDir(), { recursive: true });
 }
 
 /**
@@ -424,7 +425,7 @@ async function discoverClisFromFs(dir: string, opts: DiscoverClisOptions = {}): 
  * Files inside are scanned flat (no nested site subdirs).
  */
 export async function discoverPlugins(
-  pluginRoot: string = PLUGINS_DIR,
+  pluginRoot: string = getPluginsDir(),
   opts: { cacheFile?: string } = {},
 ): Promise<void> {
   try { await fs.promises.access(pluginRoot); } catch { return; }
