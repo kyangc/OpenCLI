@@ -58,14 +58,13 @@ export function readPluginManifest(dir: string): PluginManifest | null {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /** Returns true when the manifest declares a monorepo (has `plugins` field). */
 export function isMonorepo(manifest: PluginManifest): boolean {
-  return (
-    manifest.plugins !== undefined &&
-    manifest.plugins !== null &&
-    typeof manifest.plugins === 'object' &&
-    Object.keys(manifest.plugins).length > 0
-  );
+  return isPlainRecord(manifest.plugins) && Object.keys(manifest.plugins).length > 0;
 }
 
 /**
@@ -75,9 +74,12 @@ export function isMonorepo(manifest: PluginManifest): boolean {
 export function getEnabledPlugins(
   manifest: PluginManifest,
 ): Array<{ name: string; entry: SubPluginEntry }> {
-  if (!manifest.plugins) return [];
+  if (!isPlainRecord(manifest.plugins)) return [];
   return Object.entries(manifest.plugins)
-    .filter(([, entry]) => !entry.disabled)
+    .filter((entryPair): entryPair is [string, SubPluginEntry] => {
+      const entry = entryPair[1];
+      return isPlainRecord(entry) && !entry.disabled;
+    })
     .map(([name, entry]) => ({ name, entry }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -135,7 +137,7 @@ function satisfiesSingleConstraint(
   // ^1.2.0 → >=1.2.0 <2.0.0
   if (trimmed.startsWith('^')) {
     const target = parseVersion(trimmed.slice(1));
-    if (!target) return true;
+    if (!target) return false;
     const upper: [number, number, number] = target[0] > 0
       ? [target[0] + 1, 0, 0]
       : target[1] > 0
@@ -147,7 +149,7 @@ function satisfiesSingleConstraint(
   // ~1.2.0 → >=1.2.0 <1.3.0
   if (trimmed.startsWith('~')) {
     const target = parseVersion(trimmed.slice(1));
-    if (!target) return true;
+    if (!target) return false;
     const upper: [number, number, number] = [target[0], target[1] + 1, 0];
     return compareVersions(version, target) >= 0 && compareVersions(version, upper) < 0;
   }
@@ -155,47 +157,53 @@ function satisfiesSingleConstraint(
   // >=, <=, >, <, =
   if (trimmed.startsWith('>=')) {
     const target = parseVersion(trimmed.slice(2));
-    if (!target) return true;
+    if (!target) return false;
     return compareVersions(version, target) >= 0;
   }
   if (trimmed.startsWith('<=')) {
     const target = parseVersion(trimmed.slice(2));
-    if (!target) return true;
+    if (!target) return false;
     return compareVersions(version, target) <= 0;
   }
   if (trimmed.startsWith('>')) {
     const target = parseVersion(trimmed.slice(1));
-    if (!target) return true;
+    if (!target) return false;
     return compareVersions(version, target) > 0;
   }
   if (trimmed.startsWith('<')) {
     const target = parseVersion(trimmed.slice(1));
-    if (!target) return true;
+    if (!target) return false;
     return compareVersions(version, target) < 0;
   }
   if (trimmed.startsWith('=')) {
     const target = parseVersion(trimmed.slice(1));
-    if (!target) return true;
+    if (!target) return false;
     return compareVersions(version, target) === 0;
   }
 
   // Exact match
   const target = parseVersion(trimmed);
-  if (!target) return true;
+  if (!target) return false;
   return compareVersions(version, target) === 0;
 }
 
 /**
  * Check if a version string satisfies a range expression.
- * Space-separated constraints are ANDed together.
+ * Supports `||` disjunctions and space-separated AND constraints.
  */
 export function satisfiesRange(versionStr: string, range: string): boolean {
+  const trimmedRange = range.trim();
+  if (!trimmedRange) return true;
   const version = parseVersion(versionStr);
   if (!version) return true; // Can't parse our own version → assume ok
 
-  // Split on whitespace for multi-constraint ranges (e.g. ">=1.0.0 <2.0.0")
-  const constraints = range.trim().split(/\s+/);
-  return constraints.every((c) => satisfiesSingleConstraint(version, c));
+  const orGroups = trimmedRange.split('||');
+  return orGroups.some((rawGroup) => {
+    const normalized = rawGroup.trim().replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1');
+    if (!normalized) return false;
+    const constraints = normalized.split(/\s+/);
+    return constraints.every((c) => satisfiesSingleConstraint(version, c));
+  });
 }
 
 // ── Exports for testing ─────────────────────────────────────────────────────

@@ -33,12 +33,18 @@ export function deriveKey(req: KeyableRequest): string {
 
 export function assignKeys<T extends KeyableRequest>(requests: T[]): Array<T & { key: string }> {
     const counts = new Map<string, number>();
+    const usedKeys = new Set<string>();
     const out: Array<T & { key: string }> = [];
     for (const req of requests) {
         const base = deriveKey(req);
-        const n = counts.get(base) ?? 0;
+        let n = counts.get(base) ?? 0;
+        let key = n === 0 ? base : `${base}#${n + 1}`;
+        while (usedKeys.has(key)) {
+            n++;
+            key = `${base}#${n + 1}`;
+        }
         counts.set(base, n + 1);
-        const key = n === 0 ? base : `${base}#${n + 1}`;
+        usedKeys.add(key);
         out.push({ ...req, key });
     }
     return out;

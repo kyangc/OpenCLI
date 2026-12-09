@@ -74,7 +74,7 @@ export function buildHtmlTreeJs(opts: BuildHtmlTreeJsOptions = {}): string {
       return { selector: selector, invalidSelector: true, reason: (e && e.message) || String(e) };
     }
   } else {
-    matches = [document.documentElement];
+    matches = document.documentElement ? [document.documentElement] : [];
   }
   const matched = matches.length;
   const root = matches[0] || null;

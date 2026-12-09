@@ -179,11 +179,12 @@ export class SessionLeaseRegistry {
     }
   }
 
-  /** Active (non-expired) holder for `key`, lazily evicting a stale one. */
-  get(key: string, now: number): SessionLeaseHolder | undefined {
+  /** Active (non-expired) holder for `key`, lazily evicting a stale one unless work is in flight. */
+  get(key: string, now: number, hasPendingWork?: (runId: string) => boolean): SessionLeaseHolder | undefined {
     const current = this.leases.get(key);
     if (current === undefined) return undefined;
-    if (now - current.lastSeenAt > this.ttlMs) {
+    const alive = now - current.lastSeenAt <= this.ttlMs || hasPendingWork?.(current.runId) === true;
+    if (!alive) {
       this.leases.delete(key);
       return undefined;
     }

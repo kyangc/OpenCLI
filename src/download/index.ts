@@ -173,9 +173,9 @@ export async function httpDownload(
           return { success: false, size: 0, error: `Too many redirects (> ${maxRedirects})` };
         }
         const redirectUrl = resolveRedirectUrl(url, location);
-        const originalHost = new URL(url).hostname;
-        const redirectHost = new URL(redirectUrl).hostname;
-        const redirectOptions = originalHost === redirectHost
+        const originalOrigin = new URL(url).origin;
+        const redirectOrigin = new URL(redirectUrl).origin;
+        const redirectOptions = originalOrigin === redirectOrigin
           ? options
           : { ...options, cookies: undefined, headers: stripCookieHeaders(options.headers) };
         return httpDownload(
@@ -241,10 +241,12 @@ export function resolveRedirectUrl(currentUrl: string, location: string): string
   return new URL(location, currentUrl).toString();
 }
 
+const SENSITIVE_REDIRECT_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
+
 function stripCookieHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
   if (!headers) return headers;
   return Object.fromEntries(
-    Object.entries(headers).filter(([key]) => key.toLowerCase() !== 'cookie'),
+    Object.entries(headers).filter(([key]) => !SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())),
   );
 }
 

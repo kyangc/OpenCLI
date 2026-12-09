@@ -28,6 +28,7 @@ export interface SlotGrant {
   key: string;
   runId: string;
   slot: number;
+  prevNextGrantAt?: number;
 }
 
 interface Holder {
@@ -100,9 +101,12 @@ export class SiteSlotScheduler {
     while (pool.slots.length < input.policy.poolSize) pool.slots.push(null);
     const held = this.holderOf(input.runId);
     if (held) {
-      held.lastSeenAt = input.now;
-      this.reacquired.add(input.runId);
-      return null;
+      if (this.isAlive(held, input.now, hasPendingWork)) {
+        held.lastSeenAt = input.now;
+        this.reacquired.add(input.runId);
+        return null;
+      }
+      this.release(input.runId);
     }
     if (this.runKeys.get(input.runId) === key) return null;
     this.runKeys.set(input.runId, key);
@@ -136,11 +140,14 @@ export class SiteSlotScheduler {
     if (held) held.lastSeenAt = now;
   }
 
-  release(runId: string): void {
+  release(runId: string, rollbackNextGrantAt?: number): void {
     this.reacquired.delete(runId);
     const key = this.runKeys.get(runId);
     if (key === undefined) return;
     const pool = this.pools.get(key)!;
+    if (rollbackNextGrantAt !== undefined) {
+      pool.nextGrantAt = Math.min(pool.nextGrantAt, rollbackNextGrantAt);
+    }
     const slot = pool.slots.findIndex(h => h?.runId === runId);
     if (slot < 0) {
       this.cancel(runId);
@@ -166,9 +173,10 @@ export class SiteSlotScheduler {
         if (evicted) this.runKeys.delete(evicted.runId);
         const runId = pool.queue.shift()!;
         pool.slots[slot] = { runId, lastSeenAt: now };
+        const prevNextGrantAt = pool.nextGrantAt;
         const { minIntervalMs, maxIntervalMs } = pool.policy;
-        pool.nextGrantAt = now + minIntervalMs + this.random() * Math.max(0, maxIntervalMs - minIntervalMs);
-        grants.push({ key, runId, slot });
+        pool.nextGrantAt = Math.ceil(now + minIntervalMs + this.random() * Math.max(0, maxIntervalMs - minIntervalMs));
+        grants.push({ key, runId, slot, prevNextGrantAt });
       }
     }
     return grants;
@@ -399,7 +407,7 @@ export class SlotAdmission {
         // Post-wait recheck: the profile may have disconnected while queued.
         const failure = this.deps.routeFailure(waiter.contextId);
         if (failure) {
-          scheduler.release(grant.runId);
+          scheduler.release(grant.runId, grant.prevNextGrantAt);
           waiter.reply({ status: 503, body: { ok: false, ...failure } });
           continue;
         }

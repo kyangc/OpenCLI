@@ -19,7 +19,13 @@ export interface RenderOptions {
 }
 
 function normalizeRows(data: unknown): Record<string, unknown>[] {
-  if (Array.isArray(data)) return data;
+  if (Array.isArray(data)) {
+    return data.map(item =>
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : { value: item },
+    );
+  }
   if (data && typeof data === 'object') return [data as Record<string, unknown>];
   return [{ value: data }];
 }
@@ -99,7 +105,8 @@ function renderPlain(data: unknown): void {
 
 
 function markdownCell(value: unknown): string {
-  return String(value ?? '').replace(/\|/g, '\\|')
+  return String(value ?? '')
+    .replace(/(\\*)\|/g, (_m, backslashes: string) => backslashes + backslashes + '\\|')
     // Any embedded line break would split the physical table row.
     .replace(/\r\n?|\n/g, '<br>');
 }

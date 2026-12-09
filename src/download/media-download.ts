@@ -7,6 +7,7 @@
  * Flow: MediaItem[] → DownloadProgressTracker → httpDownload/ytdlpDownload → results
  */
 
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getErrorMessage } from '../errors.js';
@@ -104,7 +105,7 @@ export async function downloadMedia(
   if (needsYtdlp && browserCookies && browserCookies.length > 0) {
     const tempDir = getTempDir();
     fs.mkdirSync(tempDir, { recursive: true });
-    cookiesFile = path.join(tempDir, `media_cookies_${Date.now()}.txt`);
+    cookiesFile = path.join(tempDir, `media_cookies_${randomUUID()}.txt`);
     exportCookiesToNetscape(browserCookies, cookiesFile);
   }
 
@@ -169,7 +170,7 @@ export async function downloadMedia(
 
         return {
           index: i + 1,
-          type: media.type,
+          type: media.type === 'video-tweet' || media.type === 'video-ytdlp' ? 'video' : media.type,
           status: 'failed',
           size: msg,
         };

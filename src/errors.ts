@@ -74,8 +74,15 @@ export function attachTraceReceipt(err: unknown, receipt: ObservationTraceReceip
 }
 
 export function getTraceReceipt(err: unknown): ObservationTraceReceipt | undefined {
-  if (!err || (typeof err !== 'object' && typeof err !== 'function')) return undefined;
-  return (err as Record<PropertyKey, unknown>)[TRACE_RECEIPT_SYMBOL] as ObservationTraceReceipt | undefined;
+  const seen = new Set<unknown>();
+  let current = err;
+  while (current && (typeof current === 'object' || typeof current === 'function') && !seen.has(current)) {
+    seen.add(current);
+    const direct = (current as Record<PropertyKey, unknown>)[TRACE_RECEIPT_SYMBOL] as ObservationTraceReceipt | undefined;
+    if (direct) return direct;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
 }
 
 // ── Typed subclasses ─────────────────────────────────────────────────────────
@@ -297,8 +304,11 @@ export function toEnvelope(err: unknown): ErrorEnvelope {
     err !== null &&
     typeof err === 'object' &&
     typeof (err as any).code === 'string' &&
+    (err as any).code.trim().length > 0 &&
     typeof (err as any).message === 'string' &&
-    typeof (err as any).exitCode === 'number';
+    typeof (err as any).exitCode === 'number' &&
+    Number.isInteger((err as any).exitCode) &&
+    (err as any).exitCode !== 0;
   if (err instanceof CliError || isCliErrorLike) {
     const e = err as any;
     return {

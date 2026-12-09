@@ -58,7 +58,8 @@ async function executeStepWithRetry(
   op: string,
   configRetries?: number,
 ): Promise<unknown> {
-  const maxRetries = configRetries ?? (BROWSER_ONLY_STEPS.has(op) ? 2 : 0);
+  const rawRetries = configRetries ?? (BROWSER_ONLY_STEPS.has(op) ? 2 : 0);
+  const maxRetries = Math.max(0, Number.isFinite(rawRetries) ? Math.floor(rawRetries) : 0);
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {

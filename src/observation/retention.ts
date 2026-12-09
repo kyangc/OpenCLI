@@ -52,7 +52,11 @@ export function parseByteSize(value: string | number): number {
   if (!match) throw new Error(`Invalid byte size: ${value}`);
   const amount = Number(match[1]);
   const unit = (match[2] ?? 'B').toUpperCase();
-  return Math.floor(amount * BYTES_UNITS[unit]);
+  const result = Math.floor(amount * BYTES_UNITS[unit]);
+  if (!Number.isFinite(result) || result < 0) {
+    throw new Error(`Invalid byte size: ${value}`);
+  }
+  return result;
 }
 
 export function resolveTraceRetentionPolicy(input: TraceRetentionPolicyInput = {}): ResolvedTraceRetentionPolicy {
@@ -70,11 +74,23 @@ export function resolveTraceRetentionPolicy(input: TraceRetentionPolicyInput = {
   };
 }
 
+const MAX_ECMA_DATE_MS = 8.64e15;
+
 export function traceExpiresAt(createdAt: string, policyInput: TraceRetentionPolicyInput = {}): string {
   const policy = resolveTraceRetentionPolicy(policyInput);
   const createdAtMs = Date.parse(createdAt);
   const base = Number.isFinite(createdAtMs) ? createdAtMs : Date.now();
-  return new Date(base + policy.maxAgeMs).toISOString();
+  const targetMs = Math.min(MAX_ECMA_DATE_MS, base + policy.maxAgeMs);
+  return new Date(targetMs).toISOString();
+}
+
+function canonicalTracePath(dir: string): string {
+  const resolved = path.resolve(dir);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 export function pruneTraceArtifacts(
@@ -89,7 +105,7 @@ export function pruneTraceArtifacts(
   const warn = opts.warn ?? ((message: string) => log.warn(`[trace] ${message}`));
   const policy = resolveTraceRetentionPolicy(opts.policy);
   const now = opts.now ?? Date.now;
-  const protectedDirs = new Set((opts.protectedTraceDirs ?? []).map((dir) => path.resolve(dir)));
+  const protectedDirs = new Set((opts.protectedTraceDirs ?? []).map(canonicalTracePath));
 
   const entries = readTraceEntries(tracesDir, protectedDirs, warn);
   const totalBytesBefore = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
@@ -162,7 +178,7 @@ function readTraceEntries(
         dir,
         createdAtMs: readCreatedAtMs(dir, stat.mtimeMs),
         sizeBytes: directorySize(dir),
-        protected: protectedDirs.has(path.resolve(dir)),
+        protected: protectedDirs.has(canonicalTracePath(dir)),
       });
     } catch (err) {
       if (!isEnoent(err)) {

@@ -72,7 +72,9 @@ export type TargetMatchLevel = 'exact' | 'stable' | 'reidentified';
  */
 export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string {
   const safeRef = JSON.stringify(ref);
-  const nthJs = opts.nth !== undefined ? String(opts.nth | 0) : 'null';
+  const nthJs = opts.nth !== undefined
+    ? (typeof opts.nth === 'number' && Number.isInteger(opts.nth) ? String(opts.nth) : '-1')
+    : 'null';
   const firstOnMulti = opts.firstOnMulti === true ? 'true' : 'false';
   return `
     (() => {
@@ -154,14 +156,16 @@ export function resolveTargetJs(ref: string, opts: ResolveOptions = {}): string 
               if (byId) tryAdd(byId);
             }
             if (fp.testId) {
-              const byTestIdA = document.querySelectorAll('[data-testid="' + fp.testId.replace(/"/g, '\\\\"') + '"]');
+              const escTestId = fp.testId.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+              const byTestIdA = document.querySelectorAll('[data-testid="' + escTestId + '"]');
               for (let i = 0; i < byTestIdA.length; i++) tryAdd(byTestIdA[i]);
-              const byTestIdB = document.querySelectorAll('[data-test="' + fp.testId.replace(/"/g, '\\\\"') + '"]');
+              const byTestIdB = document.querySelectorAll('[data-test="' + escTestId + '"]');
               for (let i = 0; i < byTestIdB.length; i++) tryAdd(byTestIdB[i]);
             }
             // aria-label is only a useful shortlist when nothing stronger is set
             if (candidates.length === 0 && fp.ariaLabel) {
-              const byAria = document.querySelectorAll('[aria-label="' + fp.ariaLabel.replace(/"/g, '\\\\"') + '"]');
+              const escAria = fp.ariaLabel.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+              const byAria = document.querySelectorAll('[aria-label="' + escAria + '"]');
               for (let i = 0; i < byAria.length; i++) tryAdd(byAria[i]);
             }
           } catch (_) { /* bad selectors from weird fp values — skip */ }
@@ -526,7 +530,7 @@ export function prepareNativeTypeResolvedJs(opts: { skipScroll?: boolean; skipFo
       const inputTypes = new Set(['', 'text', 'search', 'url', 'tel', 'email', 'password']);
       const isInput = original instanceof HTMLInputElement;
       const isTextarea = original instanceof HTMLTextAreaElement;
-      const isTextControl = isTextarea || (isInput && inputTypes.has((original.getAttribute('type') || original.type || '').toLowerCase()));
+      const isTextControl = isTextarea || (isInput && inputTypes.has((original.type || original.getAttribute('type') || '').toLowerCase()));
       const el = editableHost || (isTextControl ? original : null);
 
       if (!el) {

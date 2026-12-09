@@ -104,12 +104,18 @@ export function loadNetworkCache(session: string, opts: LoadOptions = {}): LoadR
         if (!obj || obj.version !== 1 || !Array.isArray(obj.entries)) {
             return { status: 'corrupt' };
         }
+        if (typeof obj.session === 'string' && obj.session !== session) {
+            return { status: 'missing' };
+        }
+        if (obj.entries.some((e: unknown) => !e || typeof e !== 'object' || typeof (e as Record<string, unknown>).key !== 'string')) {
+            return { status: 'corrupt' };
+        }
         parsed = obj as NetworkCacheFile;
     } catch {
         return { status: 'corrupt' };
     }
 
-    const ttl = opts.ttlMs ?? DEFAULT_TTL_MS;
+    const ttl = typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs) ? opts.ttlMs : DEFAULT_TTL_MS;
     const now = opts.now ?? Date.now();
     const savedAt = Date.parse(parsed.savedAt);
     if (!Number.isFinite(savedAt)) return { status: 'corrupt' };

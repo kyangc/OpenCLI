@@ -67,7 +67,22 @@ export function extractSegments(path: string): string[] {
         const c = path[i];
         if (c === '.') { i++; continue; }
         if (c === '[') {
-            // Either `[N]` (numeric) or `["key"]` (quoted key). Handle both.
+            // Either `[N]` (numeric) or `["key"]` (JSON-quoted key, possibly containing `]`).
+            if (path[i + 1] === '"') {
+                let j = i + 2;
+                while (j < path.length) {
+                    if (path[j] === '\\') { j += 2; continue; }
+                    if (path[j] === '"') { j++; break; }
+                    j++;
+                }
+                if (j < path.length && path[j] === ']') {
+                    const inner = path.slice(i + 1, j);
+                    i = j + 1;
+                    try { out.push(JSON.parse(inner) as string); }
+                    catch { out.push(inner.slice(1, -1)); }
+                    continue;
+                }
+            }
             const end = path.indexOf(']', i);
             if (end === -1) break;
             const inner = path.slice(i + 1, end);
@@ -95,6 +110,7 @@ export function extractSegments(path: string): string[] {
 export function collectShapeSegments(shape: Shape): Set<string> {
     const acc = new Set<string>();
     for (const p of Object.keys(shape)) {
+        if (p === '(truncated)') continue;
         for (const seg of extractSegments(p)) acc.add(seg);
     }
     return acc;

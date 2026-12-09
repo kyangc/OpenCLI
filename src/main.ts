@@ -17,7 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCompletionsFromManifest, hasAllManifests, printCompletionScriptFast } from './completion-fast.js';
-import { getUserClisDir } from './config-paths.js';
+import { getOpenCliCacheDir, getUserClisDir } from './config-paths.js';
 import { findPackageRoot, getCliManifestPath } from './package-paths.js';
 import { PKG_VERSION } from './version.js';
 import { EXIT_CODES } from './errors.js';
@@ -54,7 +54,7 @@ if (argv[0] === '--version' || argv[0] === '-V') {
 }
 
 // Fast path: completion <shell> — print shell script without discovery
-if (argv[0] === 'completion' && argv.length >= 2) {
+if (argv[0] === 'completion' && argv.length === 2) {
   if (printCompletionScriptFast(argv[1])) {
     process.exit(EXIT_CODES.SUCCESS);
   }
@@ -113,8 +113,9 @@ try {
   //    intended override order (user adapters override built-in ones).
   //  - discoverPlugins runs last: plugins may override both built-in and user CLIs.
   const skipUserDiscovery = argv[0] === 'convention-audit';
-  const userCacheFile = path.join(os.homedir(), '.opencli', 'cache', 'user-cli-manifest.json');
-  const pluginCacheFile = path.join(os.homedir(), '.opencli', 'cache', 'plugin-cli-manifest.json');
+  const cacheDir = getOpenCliCacheDir();
+  const userCacheFile = path.join(cacheDir, 'user-cli-manifest.json');
+  const pluginCacheFile = path.join(cacheDir, 'plugin-cli-manifest.json');
   if (skipUserDiscovery) {
     await discoverClisWithOptions([BUILTIN_CLIS], { skipYamlWarnings: true });
   } else {

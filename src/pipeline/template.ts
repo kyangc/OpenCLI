@@ -30,7 +30,7 @@ export function render(template: unknown, ctx: RenderContext): unknown {
     const inner = singleExpr[1];
     if (!inner.includes('${{')) return evalExpr(inner.trim(), ctx);
   }
-  return template.replace(/\$\{\{\s*(.*?)\s*\}\}/g, (_m, expr) => String(evalExpr(expr.trim(), ctx)));
+  return template.replace(/\$\{\{\s*([\s\S]*?)\s*\}\}/g, (_m, expr) => String(evalExpr(expr.trim(), ctx)));
 }
 
 export function evalExpr(expr: string, ctx: RenderContext): unknown {
@@ -69,6 +69,33 @@ export function evalExpr(expr: string, ctx: RenderContext): unknown {
   return evalJsExpr(expr, { args, item, data, root, index });
 }
 
+function splitPipeRemainder(expr: string, start: number, segments: string[]): string[] {
+  let segStart = start;
+  let depth = 0;
+  let quote: "'" | '"' | '`' | null = null;
+  for (let i = start; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    } else if (ch === '|' && depth === 0) {
+      if (expr[i + 1] === '|') { i++; continue; }
+      segments.push(expr.slice(segStart, i).trim());
+      segStart = i + 1;
+    }
+  }
+  segments.push(expr.slice(segStart).trim());
+  return segments;
+}
+
 function splitPipeSegments(expr: string): string[] {
   if (!/['"`()[\]{}\/]/.test(expr)) {
     return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
@@ -87,11 +114,40 @@ function splitPipeSegments(expr: string): string[] {
       }
     }
   } catch {
-    // Keep legacy non-JavaScript filter arguments, such as the bare slash in join(/).
-    return expr.split(/(?<!\|)\|(?!\|)/).map(s => s.trim());
+    // Keep any already-parsed segments (e.g. regex/quoted expressions before a legacy `join(/)`)
+    // and split only the unparsed remainder with quote/bracket awareness.
+    return splitPipeRemainder(expr, start, segments);
   }
   segments.push(expr.slice(start).trim());
   return segments;
+}
+
+function parseFilterArgs(rawArgs: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const ch = rawArgs[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < rawArgs.length) {
+        current += rawArgs[++i];
+        continue;
+      }
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === ',') {
+      args.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  args.push(current.trim());
+  return args;
 }
 
 /**
@@ -101,7 +157,7 @@ function splitPipeSegments(expr: string): string[] {
  *   replace(old,new), keys, length, first, last, json
  */
 function applyFilter(filterExpr: string, value: unknown): unknown {
-  const match = filterExpr.match(/^(\w+)(?:\((.+)\))?$/);
+  const match = filterExpr.match(/^(\w+)(?:\((.*)\))?$/);
   if (!match) return value;
   const [, name, rawArgs] = match;
   const filterArg = rawArgs?.replace(/^['"]|['"]$/g, '') ?? '';
@@ -109,14 +165,17 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
   switch (name) {
     case 'default': {
       if (value === null || value === undefined || value === '') {
-        const intVal = parseInt(filterArg, 10);
-        if (!Number.isNaN(intVal) && String(intVal) === filterArg.trim()) return intVal;
+        const trimmedArg = filterArg.trim();
+        if (trimmedArg !== '' && /^-?\d+(?:\.\d+)?$/.test(trimmedArg)) {
+          const numVal = Number(trimmedArg);
+          if (Number.isFinite(numVal) && String(numVal) === trimmedArg) return numVal;
+        }
         return filterArg;
       }
       return value;
     }
     case 'join':
-      return Array.isArray(value) ? value.join(filterArg || ', ') : value;
+      return Array.isArray(value) ? value.join(rawArgs === undefined ? ', ' : filterArg) : value;
     case 'upper':
       return typeof value === 'string' ? value.toUpperCase() : value;
     case 'lower':
@@ -124,12 +183,13 @@ function applyFilter(filterExpr: string, value: unknown): unknown {
     case 'trim':
       return typeof value === 'string' ? value.trim() : value;
     case 'truncate': {
-      const n = parseInt(filterArg, 10) || 50;
+      const parsed = parseInt(filterArg, 10);
+      const n = Number.isFinite(parsed) && parsed >= 0 ? parsed : 50;
       return typeof value === 'string' && value.length > n ? `${value.slice(0, n)}...` : value;
     }
     case 'replace': {
       if (typeof value !== 'string') return value;
-      const parts = rawArgs?.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')) ?? [];
+      const parts = rawArgs !== undefined ? parseFilterArgs(rawArgs) : [];
       return parts.length >= 2 ? value.replaceAll(parts[0], parts[1]) : value;
     }
     case 'keys':
@@ -192,7 +252,7 @@ export function resolvePath(pathStr: string, ctx: RenderContext): unknown {
   else if (rootName === 'item') { obj = item; rest = parts.slice(1); }
   else if (rootName === 'data') { obj = data; rest = parts.slice(1); }
   else if (rootName === 'root') { obj = root; rest = parts.slice(1); }
-  else if (rootName === 'index') return index;
+  else if (rootName === 'index') return parts.length === 1 ? index : null;
   else { obj = item; rest = parts; }
   for (const part of rest) {
     if (isRecord(obj)) obj = obj[part];
@@ -229,29 +289,21 @@ const FORBIDDEN_EXPR_PATTERNS = /\b(constructor|__proto__|prototype|globalThis|p
  * its own clean deep-copy while still avoiding redundant JSON.stringify()
  * for the same unchanged source object across loop iterations.
  */
-const _sanitizeCache = new WeakMap<object, string>();
-
-function sanitizeContext(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj !== 'object' && typeof obj !== 'function') return obj;
-  const objRef = obj as object;
-  const cached = _sanitizeCache.get(objRef);
-  if (cached !== undefined) return JSON.parse(cached);
+function serializeForVm(obj: unknown): string {
+  if (obj === undefined) return 'undefined';
   try {
     // BigInt is non-serializable by default but is the most common cause of
-    // sanitizeContext failures (e.g. GraphQL 64-bit IDs). Coerce to string
+    // serialization failures (e.g. GraphQL 64-bit IDs). Coerce to string
     // so callers see the value instead of a silent {}.
-    const jsonStr = JSON.stringify(obj, (_key, value) =>
+    return JSON.stringify(obj, (_key, value) =>
       typeof value === 'bigint' ? value.toString() : value,
-    );
-    _sanitizeCache.set(objRef, jsonStr);
-    return JSON.parse(jsonStr);
+    ) ?? 'undefined';
   } catch (err) {
     log.warn(
       `[pipeline/template] sanitizeContext failed: ${err instanceof Error ? err.message : String(err)}. ` +
       `Returning {} for this branch. Likely cause: circular reference, Symbol, or other non-serializable value in pipeline context.`,
     );
-    return {};
+    return '{}';
   }
 }
 
@@ -277,22 +329,30 @@ function getOrCompileScript(expr: string): vm.Script {
 /**
  * Reusable VM sandbox context.
  *
- * vm.createContext() is expensive (~0.3ms per call) because it creates a new
- * V8 context with its own global object. In pipeline loops (map/filter over
- * hundreds of items), this adds up to significant overhead.
- *
- * Instead, we create the context once and mutate the sandbox properties
- * before each evaluation. This is safe because:
- *   1. Sandbox properties are sanitized (deep-copied) before assignment
- *   2. Scripts run with a 50ms timeout
- *   3. codeGeneration is disabled (no eval/Function inside the sandbox)
+ * All data objects are parsed *inside* the VM realm via `_parseInVm` so their
+ * prototype chain points to the VM realm's `Object.prototype` / `Function`
+ * (where `codeGeneration: { strings: false }` blocks dynamic code execution),
+ * rather than host-realm objects. Realm-native builtins are frozen and bound
+ * non-writably on VM `globalThis` so expressions cannot poison subsequent runs.
  */
 let _reusableSandbox: Record<string, unknown> | null = null;
 let _reusableContext: vm.Context | null = null;
+let _parseInVm: ((jsonStr: string) => unknown) | null = null;
+let _cleanInVm: (() => void) | null = null;
 
-function getReusableContext(): { sandbox: Record<string, unknown>; context: vm.Context } {
-  if (_reusableSandbox && _reusableContext) {
-    return { sandbox: _reusableSandbox, context: _reusableContext };
+function getReusableContext(): {
+  sandbox: Record<string, unknown>;
+  context: vm.Context;
+  parseInVm: (jsonStr: string) => unknown;
+  cleanInVm: () => void;
+} {
+  if (_reusableSandbox && _reusableContext && _parseInVm && _cleanInVm) {
+    return {
+      sandbox: _reusableSandbox,
+      context: _reusableContext,
+      parseInVm: _parseInVm,
+      cleanInVm: _cleanInVm,
+    };
   }
   _reusableSandbox = {
     args: {},
@@ -300,28 +360,59 @@ function getReusableContext(): { sandbox: Record<string, unknown>; context: vm.C
     data: null,
     root: null,
     index: 0,
-    encodeURIComponent,
-    decodeURIComponent,
-    JSON,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Date,
   };
   _reusableContext = vm.createContext(_reusableSandbox, {
     codeGeneration: { strings: false, wasm: false },
   });
-  return { sandbox: _reusableSandbox, context: _reusableContext };
+  const helpers = vm.runInContext(`(function() {
+    const parse = JSON.parse;
+    const names = [
+      'Math', 'JSON', 'Array', 'Date', 'String', 'Number', 'Boolean',
+      'Object', 'RegExp', 'encodeURIComponent', 'decodeURIComponent'
+    ];
+    for (const name of names) {
+      if (name in globalThis) {
+        try {
+          const val = globalThis[name];
+          if (typeof val === 'object' && val !== null) Object.freeze(val);
+          if (typeof val === 'function') {
+            if (val.prototype) Object.freeze(val.prototype);
+            Object.freeze(val);
+          }
+          Object.defineProperty(globalThis, name, {
+            value: val,
+            writable: false,
+            configurable: false,
+          });
+        } catch {}
+      }
+    }
+    const initialGlobals = new Set(Object.getOwnPropertyNames(globalThis));
+    return {
+      parseInVm: function parseJsonInVm(str) {
+        return str === 'undefined' ? undefined : parse(str);
+      },
+      cleanInVm: function cleanVmGlobals() {
+        for (const key of Object.getOwnPropertyNames(globalThis)) {
+          if (!initialGlobals.has(key)) {
+            try { delete globalThis[key]; } catch {}
+          }
+        }
+      },
+    };
+  })()`, _reusableContext) as {
+    parseInVm: (jsonStr: string) => unknown;
+    cleanInVm: () => void;
+  };
+  _parseInVm = helpers.parseInVm;
+  _cleanInVm = helpers.cleanInVm;
+  return {
+    sandbox: _reusableSandbox,
+    context: _reusableContext,
+    parseInVm: _parseInVm,
+    cleanInVm: _cleanInVm,
+  };
 }
-
-/** Properties that are part of the sandbox's initial shape and safe to keep. */
-const SANDBOX_WHITELIST = new Set([
-  'args', 'item', 'data', 'root', 'index',
-  'encodeURIComponent', 'decodeURIComponent',
-  'JSON', 'Math', 'Number', 'String', 'Boolean', 'Array', 'Date',
-]);
 
 function evalJsExpr(expr: string, ctx: RenderContext): unknown {
   // Guard against absurdly long expressions that could indicate injection.
@@ -332,21 +423,16 @@ function evalJsExpr(expr: string, ctx: RenderContext): unknown {
 
   try {
     const script = getOrCompileScript(expr);
-    const { sandbox, context } = getReusableContext();
+    const { sandbox, context, parseInVm, cleanInVm } = getReusableContext();
 
-    // Clean non-whitelisted properties that a previous script may have added.
-    // Without this, `${{ x = 42 }}` would leak `x` into subsequent evaluations.
-    for (const key of Object.keys(sandbox)) {
-      if (!SANDBOX_WHITELIST.has(key)) {
-        delete sandbox[key];
-      }
-    }
+    // Clean any global properties added inside the VM by prior evaluations.
+    cleanInVm();
 
-    // Update mutable sandbox properties — sanitizeContext severs prototype chains.
-    sandbox.args = sanitizeContext(ctx.args ?? {});
-    sandbox.item = sanitizeContext(ctx.item ?? {});
-    sandbox.data = sanitizeContext(ctx.data);
-    sandbox.root = sanitizeContext(ctx.root);
+    // Update mutable sandbox properties — parsed inside VM realm to sever host prototypes.
+    sandbox.args = parseInVm(serializeForVm(ctx.args ?? {}));
+    sandbox.item = parseInVm(serializeForVm(ctx.item ?? {}));
+    sandbox.data = parseInVm(serializeForVm(ctx.data));
+    sandbox.root = parseInVm(serializeForVm(ctx.root));
     sandbox.index = ctx.index ?? 0;
     return script.runInContext(context, { timeout: 50 });
   } catch {
@@ -363,6 +449,6 @@ export function normalizeEvaluateSource(source: string): string {
   if (stripped.startsWith('(') && stripped.endsWith(')()')) return `() => (${stripped})`;
   if (/^(async\s+)?\([^)]*\)\s*=>/.test(stripped)) return stripped;
   if (/^(async\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=>/.test(stripped)) return stripped;
-  if (stripped.startsWith('function ') || stripped.startsWith('async function ')) return stripped;
+  if (/^(async\s+)?function(?:\s|\()/.test(stripped)) return stripped;
   return `() => (${stripped})`;
 }

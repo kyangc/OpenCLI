@@ -6,6 +6,7 @@
 export interface DashPositionalManifestEntry {
   site: string;
   name: string;
+  aliases?: string[];
   args?: Array<{ name: string; positional?: boolean; required?: boolean; valueRequired?: boolean; default?: unknown }>;
   browser?: boolean;
 }
@@ -96,7 +97,7 @@ export function escapeLeadingDashPositional(
   let entry: DashPositionalManifestEntry | undefined;
   for (let k = manifest.length - 1; k >= 0; k--) {
     const candidate = manifest[k];
-    if (candidate.site === site && candidate.name === cmdName) {
+    if (candidate.site === site && (candidate.name === cmdName || candidate.aliases?.includes(cmdName))) {
       if (candidate.args?.find((a) => a.positional)?.required) {
         entry = candidate;
       }
@@ -128,6 +129,10 @@ export function escapeLeadingDashPositional(
   const trailingRest: string[] = [];
   j += 1;
   while (j < result.length) {
+    if (result[j] === '--') {
+      trailingRest.push(...result.slice(j));
+      break;
+    }
     const consumed = consumeKnownOption(result, j, options);
     if (consumed) {
       trailingOptions.push(...consumed.values);

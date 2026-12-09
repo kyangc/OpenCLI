@@ -85,10 +85,20 @@ const SHELL_SCRIPTS: Record<string, () => string> = {
  * Print completion script for the given shell. Returns true if handled, false if unknown shell.
  */
 export function printCompletionScriptFast(shell: string): boolean {
+  if (!Object.hasOwn(SHELL_SCRIPTS, shell)) return false;
   const gen = SHELL_SCRIPTS[shell];
-  if (!gen) return false;
   process.stdout.write(gen());
   return true;
+}
+
+function isValidManifestEntry(value: unknown): value is ManifestCompletionEntry {
+  return (
+    typeof value === 'object'
+    && value !== null
+    && !Array.isArray(value)
+    && typeof (value as Record<string, unknown>).site === 'string'
+    && typeof (value as Record<string, unknown>).name === 'string'
+  );
 }
 
 function loadManifestEntries(manifestPaths: string[]): ManifestCompletionEntry[] | null {
@@ -97,9 +107,12 @@ function loadManifestEntries(manifestPaths: string[]): ManifestCompletionEntry[]
   for (const manifestPath of manifestPaths) {
     try {
       const raw = fs.readFileSync(manifestPath, 'utf-8');
-      const manifest = JSON.parse(raw) as ManifestCompletionEntry[];
+      const manifest: unknown = JSON.parse(raw);
       if (!Array.isArray(manifest)) return null;
-      entries.push(...manifest);
+      for (const item of manifest) {
+        if (!isValidManifestEntry(item)) return null;
+        entries.push(item);
+      }
     } catch {
       return null;
     }

@@ -33,12 +33,20 @@ export function inferShape(value: unknown, opts: InferShapeOptions = {}): Shape 
     const out: Shape = {};
     let bytes = 2; // account for `{}` braces when serialized
     let truncated = false;
+    const truncKey = '(truncated)';
+    const truncVal = `reached ${maxBytes}B budget`;
+    const truncEntryBytes = Buffer.byteLength(JSON.stringify(truncKey), 'utf8')
+        + Buffer.byteLength(JSON.stringify(truncVal), 'utf8') + 2;
+    const reserveTrunc = 2 + truncEntryBytes <= maxBytes ? truncEntryBytes : 0;
 
     const add = (path: string, desc: string): boolean => {
         if (truncated) return false;
-        const entryBytes = JSON.stringify(path).length + JSON.stringify(desc).length + 2; // ":" + ","
-        if (bytes + entryBytes > maxBytes) {
-            out['(truncated)'] = `reached ${maxBytes}B budget`;
+        const entryBytes = Buffer.byteLength(JSON.stringify(path), 'utf8')
+            + Buffer.byteLength(JSON.stringify(desc), 'utf8') + 2; // ":" + ","
+        if (bytes + entryBytes + reserveTrunc > maxBytes) {
+            if (bytes + truncEntryBytes <= maxBytes || Object.keys(out).length === 0) {
+                out[truncKey] = truncVal;
+            }
             truncated = true;
             return false;
         }

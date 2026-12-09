@@ -81,26 +81,22 @@ function parseLine(trimmed: string): { role: string; text: string; hasText: bool
   const textMatch = line.match(/"([^"]*)"/);
   const text = textMatch ? textMatch[1] : '';
 
-  // For trailing text: strip annotations and quoted strings first, then check after last colon
-  // This avoids matching colons inside quoted labels like "Account: user@email.com"
-  let stripped = line;
-  // Remove all quoted strings
-  stripped = stripped.replace(/"[^"]*"/g, '""');
-  // Remove all bracket annotations
-  stripped = stripped.replace(/\[[^\]]*\]/g, '');
-
-  const colonIdx = stripped.lastIndexOf(':');
-  let trailingText = '';
-  if (colonIdx !== -1) {
-    const afterColon = stripped.slice(colonIdx + 1).trim();
-    if (afterColon.length > 0) {
-      // Get the actual trailing text from original line at same position
-      const origColonIdx = line.lastIndexOf(':');
-      if (origColonIdx !== -1) {
-        trailingText = line.slice(origColonIdx + 1).trim();
-      }
+  // For trailing text: locate the last structural `:` outside quoted strings and bracket annotations.
+  // This avoids matching colons inside quoted labels like "Account: user@email.com".
+  let origColonIdx = -1;
+  let inQuotes = false;
+  let bracketDepth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === '[') bracketDepth++;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+      else if (ch === ':' && bracketDepth === 0) origColonIdx = i;
     }
   }
+  const trailingText = origColonIdx !== -1 ? line.slice(origColonIdx + 1).trim() : '';
 
   return { role, text, hasText: text.length > 0 || trailingText.length > 0, trailingText };
 }
@@ -337,7 +333,7 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
           if (current[j].depth > child.depth) { hasGrandchildren = true; break; }
         }
 
-        if (!hasGrandchildren) {
+        if (!hasGrandchildren && childIdx === i + 1) {
           collapsed.push({
             ...entry,
             content: entry.content.replace(/:$/, '') + ' > ' + child.content,

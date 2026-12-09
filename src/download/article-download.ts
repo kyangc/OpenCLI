@@ -233,14 +233,7 @@ function convertToMarkdown(
   const td = createTurndown(configure, cleanSelectors);
   let md = td.turndown(contentHtml);
 
-  // Restore code block placeholders
-  codeBlocks.forEach((block, i) => {
-    const placeholder = `CODEBLOCK-PLACEHOLDER-${i}`;
-    const fenced = `\n\`\`\`${block.lang}\n${block.code}\n\`\`\`\n`;
-    md = md.replace(placeholder, () => fenced);
-  });
-
-  // Clean up
+  // Clean up prose before restoring literal code blocks so fenced blocks are never altered.
   md = md.replace(/\u00a0/g, ' ');
   // Turndown leaves behind lone dashes / middle dots when list bullets or
   // decorative separators lose their surrounding inline context.
@@ -249,7 +242,17 @@ function convertToMarkdown(
   md = md.replace(/[ \t]+$/gm, '');
   md = md.replace(/\n{3,}/g, '\n\n');
 
-  return md;
+  // Restore code block placeholders in a single pass so `-1` never matches `-10`.
+  if (codeBlocks.length > 0) {
+    md = md.replace(/CODEBLOCK-PLACEHOLDER-(\d+)\b/g, (match, indexStr: string) => {
+      const idx = Number(indexStr);
+      const block = codeBlocks[idx];
+      if (!block) return match;
+      return `\`\`\`${block.lang}\n${block.code}\n\`\`\``;
+    });
+  }
+
+  return md.replace(/^\n+/, '');
 }
 
 function replaceImageUrls(md: string, urlMap: Record<string, string>): string {
@@ -264,8 +267,15 @@ function replaceImageUrls(md: string, urlMap: Record<string, string>): string {
 // ============================================================
 
 function defaultDetectImageExt(url: string): string {
-  const extMatch = url.match(/\.(\w{3,4})(?:\?|$)/);
-  return extMatch ? extMatch[1] : 'jpg';
+  try {
+    const pathname = new URL(url).pathname;
+    const extMatch = pathname.match(/\.([a-zA-Z0-9]{3,4})$/);
+    return extMatch ? extMatch[1] : 'jpg';
+  } catch {
+    const withoutQueryOrHash = url.split(/[?#]/, 1)[0] ?? url;
+    const extMatch = withoutQueryOrHash.match(/\.([a-zA-Z0-9]{3,4})$/);
+    return extMatch ? extMatch[1] : 'jpg';
+  }
 }
 
 function normalizeImageExt(value: string): string {
@@ -416,12 +426,18 @@ export async function downloadArticle(
     cleanSelectors,
   );
 
-  const safeTitle = sanitizeFilename(data.title, maxTitleLength);
+  const rawSafeTitle = sanitizeFilename(data.title, maxTitleLength).replace(/^\.+|\.+$/g, '');
+  const safeTitle = rawSafeTitle && rawSafeTitle !== '.' && rawSafeTitle !== '..' ? rawSafeTitle : 'article';
+  const resolvedOutput = path.resolve(output);
+  const articleDir = path.resolve(resolvedOutput, safeTitle);
+  const relDir = path.relative(resolvedOutput, articleDir);
+  if (!relDir || relDir.startsWith('..') || path.isAbsolute(relDir)) {
+    throw new Error(`Resolved article directory escapes output root: ${articleDir}`);
+  }
 
   // Download images only when writing to disk. In stdout mode remote URLs
   // stay intact so the piped output is self-contained.
   if (!stdout && shouldDownloadImages && data.imageUrls && data.imageUrls.length > 0) {
-    const articleDir = path.join(output, safeTitle);
     fs.mkdirSync(articleDir, { recursive: true });
     const imagesDir = path.join(articleDir, 'images');
     fs.mkdirSync(imagesDir, { recursive: true });
@@ -459,7 +475,6 @@ export async function downloadArticle(
     }];
   }
 
-  const articleDir = path.join(output, safeTitle);
   fs.mkdirSync(articleDir, { recursive: true });
   const filename = `${safeTitle}.md`;
   const filePath = path.join(articleDir, filename);

@@ -43,6 +43,8 @@ import { BrowserOperation } from './browser/operation.js';
 const _loadedModules = new Map<string, Promise<void>>();
 /** Track mtime of loaded user adapter files for hot-reload in daemon mode. */
 const _moduleMtimes = new Map<string, number>();
+/** Modules that have been attempted at least once (so retry after load error still cache-busts). */
+const _attemptedModules = new Set<string>();
 
 export const executionHooks = {
   importModule: (specifier: string): Promise<unknown> => import(specifier),
@@ -50,7 +52,12 @@ export const executionHooks = {
 
 function getUserClisDir(): string {
   const base = process.env.OPENCLI_USER_CLIS_DIR || getConfiguredUserClisDir();
-  return path.resolve(base) + path.sep;
+  return path.resolve(base);
+}
+
+function isPathWithinDir(targetPath: string, dirPath: string): boolean {
+  const rel = path.relative(path.resolve(dirPath), path.resolve(targetPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 type TraceMode = 'off' | 'on' | 'retain-on-failure';
@@ -76,6 +83,11 @@ export function coerceAndValidateArgs(cmdArgs: Arg[], kwargs: CommandArgs): Comm
 
     if (val !== undefined && val !== null) {
       if (argDef.type === 'int' || argDef.type === 'number') {
+        if (typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+          throw new ArgumentError(
+            `Argument "${argDef.name}" must be a valid ${argDef.type === 'int' ? 'integer' : 'number'}. Received: "${val}"`,
+          );
+        }
         const num = Number(val);
         if (!Number.isFinite(num)) {
           throw new ArgumentError(`Argument "${argDef.name}" must be a valid number. Received: "${val}"`);
@@ -118,13 +130,13 @@ async function runCommand(
   if (internal._lazy && internal._modulePath) {
     const modulePath = internal._modulePath;
     // Hot-reload: if a user adapter's file has changed on disk, invalidate cache
-    const isUserAdapter = path.resolve(modulePath).startsWith(getUserClisDir());
+    const isUserAdapter = isPathWithinDir(modulePath, getUserClisDir());
     let bustCache = false;
-    if (isUserAdapter && _loadedModules.has(modulePath)) {
+    if (isUserAdapter && (_loadedModules.has(modulePath) || _attemptedModules.has(modulePath))) {
       try {
         const stat = fs.statSync(modulePath);
         const prevMtime = _moduleMtimes.get(modulePath);
-        if (prevMtime !== undefined && stat.mtimeMs !== prevMtime) {
+        if (prevMtime === undefined || stat.mtimeMs !== prevMtime) {
           bustCache = true;
           _loadedModules.delete(modulePath);
           _moduleMtimes.delete(modulePath);
@@ -132,6 +144,7 @@ async function runCommand(
       } catch { /* file may have been deleted; let import below handle it */ }
     }
     if (!_loadedModules.has(modulePath)) {
+      if (isUserAdapter) _attemptedModules.add(modulePath);
       const url = pathToFileURL(modulePath).href;
       const importUrl = bustCache ? `${url}?t=${Date.now()}` : url;
       const loadPromise = executionHooks.importModule(importUrl).then(
@@ -183,8 +196,9 @@ function resolvePreNav(cmd: CliCommand): string | null {
 function urlMatchesDomain(url: string | null | undefined, domain: string | undefined): boolean {
   if (!url || !domain) return false;
   try {
-    const hostname = new URL(url).hostname;
-    return hostname === domain || hostname.endsWith(`.${domain}`);
+    const hostname = new URL(url).hostname.toLowerCase();
+    const targetDomain = domain.toLowerCase();
+    return hostname === targetDomain || hostname.endsWith(`.${targetDomain}`);
   } catch {
     return false;
   }
@@ -194,7 +208,9 @@ function isDomainRootPreNav(preNavUrl: string, domain: string | undefined): bool
   if (!domain) return false;
   try {
     const parsed = new URL(preNavUrl);
-    const hostnameMatches = parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`);
+    const hostname = parsed.hostname.toLowerCase();
+    const targetDomain = domain.toLowerCase();
+    const hostnameMatches = hostname === targetDomain || hostname.endsWith(`.${targetDomain}`);
     const rootPath = parsed.pathname === '' || parsed.pathname === '/';
     return hostnameMatches && rootPath && parsed.search === '' && parsed.hash === '';
   } catch {
@@ -306,6 +322,8 @@ export async function executeCommand(
         leaseRun = { runId, session };
       } else if (leaseRun) {
         setDaemonRunContext({ runId: leaseRun.runId, command: fullName(cmd), access: 'write' });
+      } else {
+        setDaemonRunContext(null);
       }
       const operation = new BrowserOperation({
         operationId: session,
