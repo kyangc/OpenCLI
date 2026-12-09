@@ -185,21 +185,22 @@ export function getFormStateJs(): string {
  * - `|table|` — markdown table rendering
  */
 export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
-  const viewportExpand = opts.viewportExpand ?? 800;
-  const maxDepth = Math.max(1, Math.min(opts.maxDepth ?? 50, 200));
-  const interactiveOnly = opts.interactiveOnly ?? false;
-  const maxTextLength = opts.maxTextLength ?? 120;
-  const includeScrollInfo = opts.includeScrollInfo ?? true;
-  const bboxDedup = opts.bboxDedup ?? true;
-  const includeShadowDom = opts.includeShadowDom ?? true;
-  const includeIframes = opts.includeIframes ?? true;
-  const maxIframes = opts.maxIframes ?? 5;
-  const paintOrderCheck = opts.paintOrderCheck ?? true;
-  const annotateRefs = opts.annotateRefs ?? true;
-  const reportHidden = opts.reportHidden ?? true;
-  const filterAds = opts.filterAds ?? true;
-  const markdownTables = opts.markdownTables ?? true;
-  const previousHashes = opts.previousHashes ?? null;
+  const configLines = [
+    ['VIEWPORT_EXPAND', opts.viewportExpand ?? 800],
+    ['MAX_DEPTH', Math.max(1, Math.min(opts.maxDepth ?? 50, 200))],
+    ['INTERACTIVE_ONLY', opts.interactiveOnly ?? false],
+    ['MAX_TEXT_LEN', opts.maxTextLength ?? 120],
+    ['INCLUDE_SCROLL_INFO', opts.includeScrollInfo ?? true],
+    ['BBOX_DEDUP', opts.bboxDedup ?? true],
+    ['INCLUDE_SHADOW_DOM', opts.includeShadowDom ?? true],
+    ['INCLUDE_IFRAMES', opts.includeIframes ?? true],
+    ['MAX_IFRAMES', opts.maxIframes ?? 5],
+    ['PAINT_ORDER_CHECK', opts.paintOrderCheck ?? true],
+    ['ANNOTATE_REFS', opts.annotateRefs ?? true],
+    ['REPORT_HIDDEN', opts.reportHidden ?? true],
+    ['FILTER_ADS', opts.filterAds ?? true],
+    ['MARKDOWN_TABLES', opts.markdownTables ?? true],
+  ].map(([k, v]) => `  const ${k} = ${v};`).join('\n');
 
   return `
 (() => {
@@ -208,77 +209,20 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   ${COMPOUND_INFO_JS}
 
   // ── Config ─────────────────────────────────────────────────────────
-  const VIEWPORT_EXPAND = ${viewportExpand};
-  const MAX_DEPTH = ${maxDepth};
-  const INTERACTIVE_ONLY = ${interactiveOnly};
-  const MAX_TEXT_LEN = ${maxTextLength};
-  const INCLUDE_SCROLL_INFO = ${includeScrollInfo};
-  const BBOX_DEDUP = ${bboxDedup};
-  const INCLUDE_SHADOW_DOM = ${includeShadowDom};
-  const INCLUDE_IFRAMES = ${includeIframes};
-  const MAX_IFRAMES = ${maxIframes};
-  const PAINT_ORDER_CHECK = ${paintOrderCheck};
-  const ANNOTATE_REFS = ${annotateRefs};
-  const REPORT_HIDDEN = ${reportHidden};
-  const FILTER_ADS = ${filterAds};
-  const MARKDOWN_TABLES = ${markdownTables};
-  const PREV_HASHES = ${previousHashes ? `new Set(${previousHashes})` : 'null'};
+${configLines}
+  const PREV_HASHES = ${opts.previousHashes ? `new Set(${opts.previousHashes})` : 'null'};
 
   // ── Constants ──────────────────────────────────────────────────────
 
-  const SKIP_TAGS = new Set([
-    'script', 'style', 'noscript', 'link', 'meta', 'head',
-    'template', 'br', 'wbr', 'col', 'colgroup',
-  ]);
-
-  const SVG_CHILDREN = new Set([
-    'path', 'rect', 'g', 'circle', 'ellipse', 'line', 'polyline',
-    'polygon', 'use', 'defs', 'clippath', 'mask', 'pattern',
-    'text', 'tspan', 'lineargradient', 'radialgradient', 'stop',
-    'filter', 'fegaussianblur', 'fecolormatrix', 'feblend',
-    'symbol', 'marker', 'foreignobject', 'desc', 'title',
-  ]);
-
-  const INTERACTIVE_TAGS = new Set([
-    'a', 'button', 'input', 'select', 'textarea', 'details',
-    'summary', 'option', 'optgroup',
-  ]);
-
-  const INTERACTIVE_ROLES = new Set([
-    'button', 'link', 'menuitem', 'option', 'radio', 'checkbox',
-    'tab', 'textbox', 'combobox', 'slider', 'spinbutton',
-    'searchbox', 'switch', 'menuitemcheckbox', 'menuitemradio',
-    'treeitem', 'gridcell', 'row',
-  ]);
-
-  const LANDMARK_ROLES = new Set([
-    'main', 'navigation', 'banner', 'search', 'region',
-    'complementary', 'contentinfo', 'form', 'dialog',
-  ]);
-
-  const LANDMARK_TAGS = new Set([
-    'nav', 'main', 'header', 'footer', 'aside', 'form',
-    'search', 'dialog', 'section', 'article',
-  ]);
-
-  const ATTR_WHITELIST = new Set([
-    'id', 'name', 'type', 'value', 'placeholder', 'title', 'alt',
-    'role', 'aria-label', 'aria-expanded', 'aria-checked', 'aria-selected',
-    'aria-disabled', 'aria-valuemin', 'aria-valuemax', 'aria-valuenow',
-    'aria-haspopup', 'aria-live', 'aria-required',
-    'href', 'src', 'action', 'method', 'for', 'checked', 'selected',
-    'disabled', 'required', 'multiple', 'accept', 'min', 'max',
-    'pattern', 'maxlength', 'minlength', 'data-testid', 'data-test',
-    'contenteditable', 'tabindex', 'autocomplete',
-  ]);
-
-  const PROPAGATING_TAGS = new Set(['a', 'button']);
-
-  // Roles whose element wraps its own interactive descendants (icon spans
-  // inside a role=button, chevron inside role=link). When we see one of these,
-  // we propagate its bbox to children so we can suppress duplicate refs on
-  // undistinctive descendants that are ≥99% contained.
-  const PROPAGATING_ROLES = new Set(['button', 'link', 'menuitem', 'tab', 'option']);
+  const SKIP_TAGS = new Set(['script','style','noscript','link','meta','head','template','br','wbr','col','colgroup']);
+  const SVG_CHILDREN = new Set(['path','rect','g','circle','ellipse','line','polyline','polygon','use','defs','clippath','mask','pattern','text','tspan','lineargradient','radialgradient','stop','filter','fegaussianblur','fecolormatrix','feblend','symbol','marker','foreignobject','desc','title']);
+  const INTERACTIVE_TAGS = new Set(['a','button','input','select','textarea','details','summary','option','optgroup']);
+  const INTERACTIVE_ROLES = new Set(['button','link','menuitem','option','radio','checkbox','tab','textbox','combobox','slider','spinbutton','searchbox','switch','menuitemcheckbox','menuitemradio','treeitem','gridcell','row']);
+  const LANDMARK_ROLES = new Set(['main','navigation','banner','search','region','complementary','contentinfo','form','dialog']);
+  const LANDMARK_TAGS = new Set(['nav','main','header','footer','aside','form','search','dialog','section','article']);
+  const ATTR_WHITELIST = new Set(['id','name','type','value','placeholder','title','alt','role','aria-label','aria-expanded','aria-checked','aria-selected','aria-disabled','aria-valuemin','aria-valuemax','aria-valuenow','aria-haspopup','aria-live','aria-required','href','src','action','method','for','checked','selected','disabled','required','multiple','accept','min','max','pattern','maxlength','minlength','data-testid','data-test','contenteditable','tabindex','autocomplete']);
+  const PROPAGATING_TAGS = new Set(['a','button']);
+  const PROPAGATING_ROLES = new Set(['button','link','menuitem','tab','option']);
 
   function isBboxPropagator(el, tag) {
     if (PROPAGATING_TAGS.has(tag)) return true;
@@ -370,13 +314,21 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   // ── Ad/Noise Detection ─────────────────────────────────────────────
 
+  const classStr = (el) => typeof el.className === 'string' ? el.className : el.className?.baseVal || '';
+
+  function shortenHref(val) {
+    try {
+      const u = new URL(val, location.origin);
+      return u.origin === location.origin ? u.pathname + u.search + u.hash : val;
+    } catch {
+      return val;
+    }
+  }
+
   function isAdElement(el) {
     if (!FILTER_ADS) return false;
     try {
-      const id = el.id || '';
-      const cls = el.className || '';
-      const testStr = id + ' ' + (typeof cls === 'string' ? cls : '');
-      if (AD_SELECTOR_RE.test(testStr)) return true;
+      if (AD_SELECTOR_RE.test((el.id || '') + ' ' + classStr(el))) return true;
       if (el.tagName === 'IFRAME') {
         const src = el.src || '';
         for (const p of AD_PATTERNS) { if (src.includes(p)) return true; }
@@ -449,10 +401,8 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   }
 
   function isSearchElement(el) {
-    // Check class names for search indicators
-    // Note: SVG elements have className as SVGAnimatedString (not a string), use baseVal
-    const className = (typeof el.className === 'string' ? el.className : el.className?.baseVal || '').toLowerCase();
-    const classes = className.split(/\\s+/).filter(Boolean);
+    // SVG elements expose className as SVGAnimatedString, so classStr falls back to baseVal.
+    const classes = classStr(el).toLowerCase().split(/\\s+/).filter(Boolean);
     for (const cls of classes) {
       const cleaned = cls.replace(/[^a-z0-9-]/g, '');
       if (SEARCH_INDICATORS.has(cleaned)) return true;
@@ -539,12 +489,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
   // ── Element Hashing (for incremental diff) ─────────────────────────
 
   function hashElement(el) {
-    // Simple hash: tag + id + className + textContent prefix
-    const tag = el.tagName || '';
-    const id = el.id || '';
-    const cls = (typeof el.className === 'string' ? el.className : '').slice(0, 50);
-    const text = (el.textContent || '').trim().slice(0, 40);
-    const s = tag + '|' + id + '|' + cls + '|' + text;
+    const s = (el.tagName || '') + '|' + (el.id || '') + '|' + classStr(el).slice(0, 50) + '|' + (el.textContent || '').trim().slice(0, 40);
     let h = 0;
     for (let i = 0; i < s.length; i++) {
       h = ((h << 5) - h + s.charCodeAt(i)) | 0;
@@ -556,19 +501,22 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   function serializeAttrs(el) {
     const parts = [];
+    let hasValue = false;
+    let hasChecked = false;
     for (const attr of el.attributes) {
       if (!ATTR_WHITELIST.has(attr.name)) continue;
       let val = attr.value.trim();
       if (!val) continue;
       if (val.length > 120) val = val.slice(0, 100) + '…';
       if (attr.name === 'type' && val.toLowerCase() === el.tagName.toLowerCase()) continue;
-      if (attr.name === 'value' && el.getAttribute('type') === 'password') { parts.push('value=••••'); continue; }
+      if (attr.name === 'value') {
+        hasValue = true;
+        if (el.getAttribute('type') === 'password') { parts.push('value=••••'); continue; }
+      }
+      if (attr.name === 'checked') hasChecked = true;
       if (attr.name === 'href') {
         if (val.startsWith('javascript:')) continue;
-        try {
-          const u = new URL(val, location.origin);
-          if (u.origin === location.origin) val = u.pathname + u.search + u.hash;
-        } catch {}
+        val = shortenHref(val);
       }
       parts.push(attr.name + '=' + val);
     }
@@ -576,19 +524,21 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
     const tag = el.tagName;
     if (tag === 'INPUT') {
       const type = (el.getAttribute('type') || 'text').toLowerCase();
-      const fmts = { 'date':'YYYY-MM-DD', 'time':'HH:MM', 'datetime-local':'YYYY-MM-DDTHH:MM', 'month':'YYYY-MM', 'week':'YYYY-W##' };
+      const fmts = { date: 'YYYY-MM-DD', time: 'HH:MM', 'datetime-local': 'YYYY-MM-DDTHH:MM', month: 'YYYY-MM', week: 'YYYY-W##' };
       if (fmts[type]) parts.push('format=' + fmts[type]);
-      if (['text','email','tel','url','search','number','date','time','datetime-local','month','week'].includes(type)) {
-        if (el.value && !parts.some(p => p.startsWith('value='))) parts.push('value=' + capText(el.value));
+      if (!hasValue && el.value) {
+        if (type === 'password') parts.push('value=••••');
+        else if (['text','email','tel','url','search','number','date','time','datetime-local','month','week'].includes(type)) {
+          parts.push('value=' + capText(el.value));
+        }
       }
-      if (type === 'password' && el.value && !parts.some(p => p.startsWith('value='))) parts.push('value=••••');
-      if ((type === 'checkbox' || type === 'radio') && el.checked && !parts.some(p => p.startsWith('checked'))) parts.push('checked');
+      if ((type === 'checkbox' || type === 'radio') && el.checked && !hasChecked) parts.push('checked');
       if (type === 'file' && el.files && el.files.length > 0) parts.push('files=' + Array.from(el.files).map(f => f.name).join(','));
     }
-    if (tag === 'TEXTAREA' && el.value && !parts.some(p => p.startsWith('value='))) parts.push('value=' + capText(el.value));
+    if (tag === 'TEXTAREA' && el.value && !hasValue) parts.push('value=' + capText(el.value));
     if (tag === 'SELECT') {
       const sel = el.options?.[el.selectedIndex];
-      if (sel && !parts.some(p => p.startsWith('value='))) parts.push('value=' + capText(sel.textContent));
+      if (sel && !hasValue) parts.push('value=' + capText(sel.textContent));
       const optEls = Array.from(el.options || []).slice(0, 6);
       if (optEls.length > 0) {
         const ot = optEls.map(o => capText(o.textContent).slice(0, 30));
@@ -617,10 +567,7 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
           if (links.length === 1 && text) {
             const href = links[0].getAttribute('href');
             if (href && !href.startsWith('javascript:')) {
-              try {
-                const u = new URL(href, location.origin);
-                text = '[' + text + '](' + (u.origin === location.origin ? u.pathname + u.search : href) + ')';
-              } catch { text = '[' + text + '](' + href + ')'; }
+              text = '[' + text + '](' + shortenHref(href) + ')';
             }
           }
           cells.push(text || '');
@@ -856,29 +803,25 @@ export function generateSnapshotJs(opts: DomSnapshotOptions = {}): string {
 
   function walkIframe(el, depth) {
     const indent = '  '.repeat(depth);
+    const attrs = serializeAttrs(el);
+    const attrStr = attrs ? ' ' + attrs : '';
+    const emitUnavailable = (reason) => {
+      lines.push(indent + '|iframe|[F' + crossOriginIndex + ']<iframe' + attrStr + ' /> (' + reason + ', use: opencli browser frames + browser eval --frame <index>)');
+      crossOriginIndex++;
+      return false;
+    };
     try {
       const doc = el.contentDocument;
-      if (!doc || !doc.body) {
-        const attrs = serializeAttrs(el);
-        const frameLabel = '[F' + crossOriginIndex + ']';
-        lines.push(indent + '|iframe|' + frameLabel + '<iframe' + (attrs ? ' ' + attrs : '') + ' /> (cross-origin, use: opencli browser frames + browser eval --frame <index>)');
-        crossOriginIndex++;
-        return false;
-      }
+      if (!doc || !doc.body) return emitUnavailable('cross-origin');
       iframeCount++;
-      const attrs = serializeAttrs(el);
-      lines.push(indent + '|iframe|<iframe' + (attrs ? ' ' + attrs : '') + ' />');
+      lines.push(indent + '|iframe|<iframe' + attrStr + ' />');
       let has = false;
       for (const child of doc.body.children) {
         if (walk(child, depth + 1, null)) has = true;
       }
       return has;
     } catch {
-      const attrs = serializeAttrs(el);
-      const frameLabel = '[F' + crossOriginIndex + ']';
-      lines.push(indent + '|iframe|' + frameLabel + '<iframe' + (attrs ? ' ' + attrs : '') + ' /> (blocked, use: opencli browser frames + browser eval --frame <index>)');
-      crossOriginIndex++;
-      return false;
+      return emitUnavailable('blocked');
     }
   }
 

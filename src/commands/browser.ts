@@ -52,10 +52,8 @@ function parseDurationMs(raw: unknown, flagName: string): number | null | { erro
   const str = String(raw).trim();
   const match = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(str);
   if (!match) return { error: `--${flagName} must be a duration like 500ms, 30s, 2m, got "${str}"` };
-  const value = Number.parseFloat(match[1]);
-  const unit = match[2] ?? 'ms';
-  const multiplier = unit === 'h' ? 3_600_000 : unit === 'm' ? 60_000 : unit === 's' ? 1_000 : 1;
-  return Math.round(value * multiplier);
+  const multiplier = match[2] === 'h' ? 3_600_000 : match[2] === 'm' ? 60_000 : match[2] === 's' ? 1_000 : 1;
+  return Math.round(Number.parseFloat(match[1]) * multiplier);
 }
 
 function timestampFromRaw(value: unknown): number {
@@ -63,8 +61,9 @@ function timestampFromRaw(value: unknown): number {
 }
 
 function toIsoTimestamp(timestamp: unknown): string | undefined {
-  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return undefined;
-  return new Date(timestamp).toISOString();
+  return typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0
+    ? new Date(timestamp).toISOString()
+    : undefined;
 }
 
 interface ExtensionSessionEntry {
@@ -81,14 +80,44 @@ interface ExtensionSessionEntry {
   idleDeadlineAt: number | null;
 }
 
-function formatLeaseSummary(lease: SessionLeaseHolder | undefined) {
-  if (!lease) return null;
+function formatSessionRow(base: {
+  session: string;
+  surface: string;
+  kind: string;
+  ownership: string;
+  lifecycle: string;
+  windowRole: string | null;
+  contextId: string;
+  windowId: number;
+  tabs: ExtensionSessionEntry['tabs'];
+  lastActivityMs: number;
+  idleDeadlineAt: number | null;
+  lease?: SessionLeaseHolder;
+  activity?: DaemonSessionActivity;
+}) {
+  const { lease, activity, lastActivityMs } = base;
   return {
-    runId: lease.runId,
-    command: lease.command,
-    pid: lease.pid,
-    startedAt: toIsoTimestamp(lease.startedAt) ?? null,
-    lastSeenAt: toIsoTimestamp(lease.lastSeenAt) ?? null,
+    session: base.session,
+    surface: base.surface,
+    kind: base.kind,
+    ownership: base.ownership,
+    lifecycle: base.lifecycle,
+    windowRole: base.windowRole,
+    contextId: base.contextId,
+    windowId: base.windowId,
+    tabs: base.tabs,
+    pid: lease?.pid ?? activity?.pid ?? null,
+    inFlight: activity?.inFlight ?? false,
+    lastCommand: activity?.command ?? lease?.command ?? null,
+    lastActivityAt: lastActivityMs > 0 ? (toIsoTimestamp(lastActivityMs) ?? null) : null,
+    idleDeadlineAt: toIsoTimestamp(base.idleDeadlineAt) ?? null,
+    activeLease: lease ? {
+      runId: lease.runId,
+      command: lease.command,
+      pid: lease.pid,
+      startedAt: toIsoTimestamp(lease.startedAt) ?? null,
+      lastSeenAt: toIsoTimestamp(lease.lastSeenAt) ?? null,
+    } : null,
   };
 }
 
@@ -122,30 +151,12 @@ function buildSessionList(opts: {
       const activityMatch = lookupByKeys(activityByKey, ctx, entry.surface, entry.session);
       seenKeys.add(leaseMatch.key);
       seenKeys.add(activityMatch.key);
-      const lease = leaseMatch.value;
-      const activity = activityMatch.value;
-      const latestActivityMs = Math.max(
-        entry.lastActivityAt ?? 0,
-        activity?.lastActivityAt ?? 0,
-        lease?.lastSeenAt ?? 0,
-      );
-      return {
-        session: entry.session,
-        surface: entry.surface,
-        kind: entry.kind,
-        ownership: entry.ownership,
-        lifecycle: entry.lifecycle,
-        windowRole: entry.windowRole,
-        contextId: entry.contextId,
-        windowId: entry.windowId,
-        tabs: entry.tabs,
-        pid: lease?.pid ?? activity?.pid ?? null,
-        inFlight: activity?.inFlight ?? false,
-        lastCommand: activity?.command ?? lease?.command ?? null,
-        lastActivityAt: latestActivityMs > 0 ? (toIsoTimestamp(latestActivityMs) ?? null) : null,
-        idleDeadlineAt: toIsoTimestamp(entry.idleDeadlineAt) ?? null,
-        activeLease: formatLeaseSummary(lease),
-      };
+      return formatSessionRow({
+        ...entry,
+        lastActivityMs: Math.max(entry.lastActivityAt ?? 0, activityMatch.value?.lastActivityAt ?? 0, leaseMatch.value?.lastSeenAt ?? 0),
+        lease: leaseMatch.value,
+        activity: activityMatch.value,
+      });
     });
 
   for (const lease of opts.sessionLeases ?? []) {
@@ -155,8 +166,7 @@ function buildSessionList(opts: {
     if (opts.contextFilter && parsed.contextId !== opts.contextFilter) continue;
     if (opts.surfaceFilter && parsed.surface !== opts.surfaceFilter) continue;
     const activity = activityByKey.get(lease.key);
-    const latestActivityMs = Math.max(activity?.lastActivityAt ?? 0, lease.lastSeenAt ?? 0);
-    rows.push({
+    rows.push(formatSessionRow({
       session: parsed.session,
       surface: parsed.surface,
       kind: 'lease',
@@ -166,17 +176,14 @@ function buildSessionList(opts: {
       contextId: parsed.contextId,
       windowId: -1,
       tabs: [],
-      pid: lease.pid ?? activity?.pid ?? null,
-      inFlight: activity?.inFlight ?? false,
-      lastCommand: activity?.command ?? lease.command,
-      lastActivityAt: latestActivityMs > 0 ? (toIsoTimestamp(latestActivityMs) ?? null) : null,
+      lastActivityMs: Math.max(activity?.lastActivityAt ?? 0, lease.lastSeenAt ?? 0),
       idleDeadlineAt: null,
-      activeLease: formatLeaseSummary(lease),
-    });
+      lease,
+      activity,
+    }));
   }
 
-  rows.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
-  return rows;
+  return rows.sort((a, b) => a.surface.localeCompare(b.surface) || a.session.localeCompare(b.session));
 }
 
 function filterByTimeWindow<T extends { timestamp?: number }>(items: T[], opts: { sinceMs?: number | null; untilMs?: number | null }, now: number = Date.now()): T[] {
@@ -284,13 +291,9 @@ type BrowserTabSummary = {
   page?: string;
 };
 
-function getBrowserCacheDir(): string {
-  return getOpenCliCacheDir();
-}
-
 function getBrowserTargetStatePath(scope: string): string {
   const safeSession = scope.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  return path.join(getBrowserCacheDir(), 'browser-state', `${safeSession}.json`);
+  return path.join(getOpenCliCacheDir(), 'browser-state', `${safeSession}.json`);
 }
 
 function loadBrowserTargetState(scope: string): BrowserTargetState | null {
@@ -535,6 +538,12 @@ function parseScreenshotDim(val: string, label: string): number {
 }
 
 
+class StructuredBrowserFailure extends Error {
+  constructor(readonly payload: Record<string, unknown>, readonly exitCode: number = EXIT_CODES.USAGE_ERROR) {
+    super(String(payload.message ?? ''));
+  }
+}
+
 export function registerBrowserCommands(program: Command): Command {
   const browser = program.command('browser')
     .option('--session <name>', 'Page session (required for page commands)')
@@ -542,13 +551,8 @@ export function registerBrowserCommands(program: Command): Command {
     .description('Inspect pages, interact with elements, and manage Chrome resources');
   const originalBrowserDescription = browser.description();
 
-  /**
-   * Resolve a `<target>` (numeric ref or CSS selector) via the unified resolver.
-   * Returns the CSS match count so callers can propagate `matches_n` into the
-   * JSON envelope printed back to the agent.
-   */
   async function resolveRef(
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
+    page: IPage,
     ref: string,
     opts: ResolveOptions = {},
   ): Promise<{ matches_n: number; match_level: TargetMatchLevel }> {
@@ -567,57 +571,36 @@ export function registerBrowserCommands(program: Command): Command {
     return { matches_n: resolution.matches_n, match_level: resolution.match_level };
   }
 
-  /**
-   * Parse `--nth <n>` flag, returning the parsed 0-based index or a usage error.
-   * The surface mirrors `--depth` etc. in `browser get html --as json`: the flag
-   * is optional, must be a non-negative integer when present, and on failure we
-   * emit the structured error envelope rather than throwing past the command.
-   */
-  function parseNthFlag(raw: unknown): number | null | { error: string } {
+  function parseNonNegInt(raw: unknown, flag: string, code = 'usage_error', opts: { positive?: boolean } = {}): number | null {
     if (raw === undefined || raw === null || raw === '') return null;
     const str = String(raw);
-    if (!/^\d+$/.test(str)) {
-      return { error: `--nth must be a non-negative integer, got "${str}"` };
+    const valid = /^\d+$/.test(str) && (!opts.positive || Number.parseInt(str, 10) > 0);
+    if (!valid) {
+      throw new StructuredBrowserFailure({
+        code,
+        message: `${flag} must be a ${opts.positive ? 'positive' : 'non-negative'} integer, got "${str}"`,
+      }, EXIT_CODES.USAGE_ERROR);
     }
     return Number.parseInt(str, 10);
   }
 
-  /** Emit the `{ error: { code, message, hint?, candidates?, matches_n? } }` envelope used by the selector-first commands. */
-  function emitTargetError(err: TargetError): void {
-    emitFailure({
-      code: err.code,
-      message: err.message,
-      hint: err.hint,
-      ...(err.candidates && { candidates: err.candidates }),
-      ...(err.matches_n !== undefined && { matches_n: err.matches_n }),
-    });
+  function resolveNthOpts(raw: unknown, flag = '--nth'): ResolveOptions {
+    const n = parseNonNegInt(raw, flag);
+    return n !== null ? { nth: n } : {};
   }
 
-  function isJavaScriptDialogMessage(message: string): boolean {
-    const normalized = message.toLowerCase();
-    return normalized.includes('javascript dialog');
+  function parseTimeWindowOrThrow(opts: { since?: unknown; until?: unknown }, errorExit: number = EXIT_CODES.USAGE_ERROR) {
+    const sinceMs = parseDurationMs(opts.since, 'since');
+    if (sinceMs && typeof sinceMs === 'object') throw new StructuredBrowserFailure({ code: 'invalid_since', message: sinceMs.error }, errorExit);
+    const untilMs = parseDurationMs(opts.until, 'until');
+    if (untilMs && typeof untilMs === 'object') throw new StructuredBrowserFailure({ code: 'invalid_until', message: untilMs.error }, errorExit);
+    return { sinceMs, untilMs };
   }
 
-  function emitJavaScriptDialogError(message: string): void {
-    emitFailure({
-      code: 'javascript_dialog_open',
-      message,
-      hint: 'Handle the modal first: opencli browser dialog accept (or dismiss). Use --text for prompt dialogs.',
-    });
-  }
-
-  function emitBrowserCommandErrorEnvelope(err: BrowserCommandError): void {
-    if (!err.code) return;
-    emitFailure({
-      code: err.code,
-      message: err.message,
-      ...(err.hint ? { hint: err.hint } : {}),
-    });
-  }
-
-  function logBrowserCommandError(err: BrowserCommandError): void {
-    log.error(err.message);
-    if (err.hint) log.error(`Hint: ${err.hint}`);
+  async function ensureNetworkCapture(page: IPage): Promise<void> {
+    if (!(await page.startNetworkCapture?.())) {
+      try { await page.evaluate(NETWORK_INTERCEPTOR_JS); } catch { /* non-fatal */ }
+    }
   }
 
   function browserLifecycle<Args extends unknown[]>(action: (...args: Args) => Promise<unknown>) {
@@ -646,59 +629,56 @@ export function registerBrowserCommands(program: Command): Command {
   }
 
   /** Wrap browser actions with error handling and optional --json output */
-  function browserAction<Args extends unknown[]>(fn: (page: Awaited<ReturnType<typeof getBrowserPage>>, ...args: Args) => Promise<unknown>) {
+  function browserAction<Args extends unknown[]>(fn: (page: IPage, ...args: Args) => Promise<unknown>) {
     return browserLifecycle(async (...args: Args) => {
-      let page: Awaited<ReturnType<typeof getBrowserPage>> | null = null;
       try {
         const command = args.at(-1) instanceof Command ? args.at(-1) as Command : undefined;
-        const targetPage = getBrowserTargetId(command);
-        const session = getBrowserSession(command);
-        const profileSelection = getBrowserProfileSelection(command);
-        const windowMode = getBrowserWindowMode(command, 'foreground');
-        page = await getBrowserPage(session, targetPage, profileSelection, { windowMode });
+        const page = await getBrowserPage(
+          getBrowserSession(command),
+          getBrowserTargetId(command),
+          getBrowserProfileSelection(command),
+          { windowMode: getBrowserWindowMode(command, 'foreground') },
+        );
         await fn(page, ...args);
       } catch (err) {
-        if (isJavaScriptDialogMessage(getErrorMessage(err))) emitJavaScriptDialogError(getErrorMessage(err));
-        else emitFailure(err);
+        if (err instanceof StructuredBrowserFailure) {
+          emitFailure(err.payload, err.exitCode);
+        } else if (getErrorMessage(err).toLowerCase().includes('javascript dialog')) {
+          emitFailure({
+            code: 'javascript_dialog_open',
+            message: getErrorMessage(err),
+            hint: 'Handle the modal first: opencli browser dialog accept (or dismiss). Use --text for prompt dialogs.',
+          });
+        } else {
+          emitFailure(err);
+        }
       }
     });
   }
 
-  type BrowserSessionCommandContext = {
-    session: string;
-    contextId?: string;
-  };
-
-  function browserSessionCommandAction(fn: (ctx: BrowserSessionCommandContext) => Promise<void>) {
-    return browserLifecycle(async (optsOrCommand: unknown, maybeCommand?: Command) => {
+  for (const [name, desc, run] of [
+    ['bind', 'Bind the current Chrome tab/window to the browser session named by <session>', async (session: string, contextId?: string) => {
+      const data = await bindTab(session, { ...(contextId && { contextId }) });
+      saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
+      emitResult({ session, ...((data && typeof data === 'object') ? data as Record<string, unknown> : { data }) });
+    }],
+    ['unbind', 'Detach the bound browser session named by <session> without closing the user tab/window', async (session: string, contextId?: string) => {
+      await sendCommand('close-window', { session, surface: 'browser', ...(contextId && { contextId }) });
+      saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
+      emitResult({ unbound: true, session });
+    }],
+  ] as const) {
+    browser.command(name).description(desc).action(browserLifecycle(async (optsOrCommand: unknown, maybeCommand?: Command) => {
       const command = optsOrCommand instanceof Command ? optsOrCommand : maybeCommand;
       try {
         const session = getBrowserSession(command);
         const profileSelection = getBrowserProfileSelection(command);
-        const contextId = profileSelection?.contextId;
         const { BrowserBridge } = await import('../browser/index.js');
-        const bridge = new BrowserBridge();
-        await bridge.connect({ timeout: DEFAULT_BROWSER_CONNECT_TIMEOUT, session, surface: 'browser', ...profileRouteParams(profileSelection) });
-        await fn({ session, contextId });
+        await new BrowserBridge().connect({ timeout: DEFAULT_BROWSER_CONNECT_TIMEOUT, session, surface: 'browser', ...profileRouteParams(profileSelection) });
+        await run(session, profileSelection?.contextId);
       } catch (err) { emitFailure(err); }
-    });
+    }));
   }
-
-  browser.command('bind')
-    .description('Bind the current Chrome tab/window to the browser session named by <session>')
-    .action(browserSessionCommandAction(async ({ session, contextId }) => {
-      const data = await bindTab(session, { ...(contextId && { contextId }) });
-      saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
-      emitResult({ session, ...((data && typeof data === 'object') ? data as Record<string, unknown> : { data }) });
-    }));
-
-  browser.command('unbind')
-    .description('Detach the bound browser session named by <session> without closing the user tab/window')
-    .action(browserSessionCommandAction(async ({ session, contextId }) => {
-      await sendCommand('close-window', { session, surface: 'browser', ...(contextId && { contextId }) });
-      saveBrowserTargetState(undefined, getBrowserScope(session, contextId));
-      emitResult({ unbound: true, session });
-    }));
 
   const browserSession = browser
     .command('session')
@@ -843,17 +823,14 @@ export function registerBrowserCommands(program: Command): Command {
 
   addBrowserTabOption(browser.command('open').argument('<url>').description('Open URL in the browser session'))
     .action(browserAction(async (page, url) => {
-      // Start session-level capture before navigation (catches initial requests)
       const hasSessionCapture = await page.startNetworkCapture?.() ?? false;
       await page.goto(url);
       await page.wait(2);
-      // Fallback: inject JS interceptor when session capture is unavailable
       if (!hasSessionCapture) {
         try { await page.evaluate(NETWORK_INTERCEPTOR_JS); } catch { /* non-fatal */ }
       }
-      const currentUrl = await page.getCurrentUrl?.() ?? url;
       emitResult({
-        url: currentUrl,
+        url: await page.getCurrentUrl?.() ?? url,
         ...(page.getActivePage?.() ? { page: page.getActivePage?.() } : {}),
       });
     }));
@@ -948,26 +925,12 @@ export function registerBrowserCommands(program: Command): Command {
     .option('--follow', 'Continuously print new console messages as JSON lines', false)
     .description('Read recent browser console messages')
     .action(browserAction(async (page, opts) => {
-      const sinceMs = parseDurationMs(opts.since, 'since');
-      const untilMs = parseDurationMs(opts.until, 'until');
-      if (sinceMs && typeof sinceMs === 'object') {
-        emitFailure({ code: 'invalid_since', message: sinceMs.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      if (untilMs && typeof untilMs === 'object') {
-        emitFailure({ code: 'invalid_until', message: untilMs.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const normalize = (messages: unknown[]): Array<Record<string, unknown>> => messages.map((message) => {
-        if (message && typeof message === 'object') {
-          const record = message as Record<string, unknown>;
-          return {
-            ...record,
-            timestamp: timestampFromRaw(record.timestamp),
-          };
-        }
-        return { type: 'log', text: String(message), timestamp: Date.now() };
-      });
+      const { sinceMs, untilMs } = parseTimeWindowOrThrow(opts);
+      const normalize = (messages: unknown[]): Array<Record<string, unknown>> => messages.map((message) => (
+        message && typeof message === 'object'
+          ? { ...(message as Record<string, unknown>), timestamp: timestampFromRaw((message as Record<string, unknown>).timestamp) }
+          : { type: 'log', text: String(message), timestamp: Date.now() }
+      ));
       const filter = (messages: Array<Record<string, unknown>>) =>
         filterByTimeWindow(messages, { sinceMs, untilMs }).filter((message) => {
           if (opts.level === 'all') return true;
@@ -1032,205 +995,105 @@ export function registerBrowserCommands(program: Command): Command {
   // `browser find --css <sel>` lets agents jump straight from a semantic
   // selector to a JSON list of matching elements, without having to parse
   // the free-text state snapshot to recover indices.
-  const addSemanticLocatorOptions = (cmd: Command): Command => cmd
-    .option('--role <role>', 'Semantic role (button, link, textbox, option, etc.)')
-    .option('--name <text>', 'Accessible name contains text (aria-label, label, title, placeholder, or visible text)')
-    .option('--label <text>', 'Associated label contains text')
-    .option('--text <text>', 'Visible text contains text')
-    .option('--testid <id>', 'data-testid / data-test / test-id contains id');
+  const SEMANTIC_KEYS = ['role', 'name', 'label', 'text', 'testid'] as const;
 
-  const addPrefixedSemanticLocatorOptions = (cmd: Command, prefix: string): Command => cmd
-    .option(`--${prefix}-role <role>`, `${prefix} semantic role`)
-    .option(`--${prefix}-name <text>`, `${prefix} accessible name contains text`)
-    .option(`--${prefix}-label <text>`, `${prefix} associated label contains text`)
-    .option(`--${prefix}-text <text>`, `${prefix} visible text contains text`)
-    .option(`--${prefix}-testid <id>`, `${prefix} data-testid / data-test / test-id contains id`);
+  const addSemanticLocatorOptions = (cmd: Command, prefix?: string): Command => {
+    const p = prefix ? `${prefix}-` : '';
+    const descPrefix = prefix ? `${prefix} ` : '';
+    return cmd
+      .option(`--${p}role <role>`, prefix ? `${descPrefix}semantic role` : 'Semantic role (button, link, textbox, option, etc.)')
+      .option(`--${p}name <text>`, prefix ? `${descPrefix}accessible name contains text` : 'Accessible name contains text (aria-label, label, title, placeholder, or visible text)')
+      .option(`--${p}label <text>`, prefix ? `${descPrefix}associated label contains text` : 'Associated label contains text')
+      .option(`--${p}text <text>`, prefix ? `${descPrefix}visible text contains text` : 'Visible text contains text')
+      .option(`--${p}testid <id>`, prefix ? `${descPrefix}data-testid / data-test / test-id contains id` : 'data-testid / data-test / test-id contains id');
+  };
 
-  const semanticLocatorFromOptions = (opts: Record<string, unknown>): SemanticFindOptions | null => {
+  const semanticLocatorFromOptions = (opts: Record<string, unknown>, prefix?: string): SemanticFindOptions | null => {
     const locator: SemanticFindOptions = {};
-    for (const key of ['role', 'name', 'label', 'text', 'testid'] as const) {
-      const value = opts[key];
+    for (const key of SEMANTIC_KEYS) {
+      const optKey = prefix ? `${prefix}${key[0].toUpperCase()}${key.slice(1)}` : key;
+      const value = opts[optKey];
       if (typeof value === 'string' && value.trim()) locator[key] = value.trim();
     }
     return Object.keys(locator).length > 0 ? locator : null;
   };
 
-  const prefixedSemanticLocatorFromOptions = (opts: Record<string, unknown>, prefix: string): SemanticFindOptions | null => {
-    const locator: SemanticFindOptions = {};
-    const map = {
-      role: `${prefix}Role`,
-      name: `${prefix}Name`,
-      label: `${prefix}Label`,
-      text: `${prefix}Text`,
-      testid: `${prefix}Testid`,
-    } as const;
-    for (const key of ['role', 'name', 'label', 'text', 'testid'] as const) {
-      const value = opts[map[key]];
-      if (typeof value === 'string' && value.trim()) locator[key] = value.trim();
-    }
-    return Object.keys(locator).length > 0 ? locator : null;
-  };
-
-  const semanticTargetFromLocator = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    locator: SemanticFindOptions,
+  async function resolveTargetFromLocatorOrExplicit(
+    page: IPage,
+    target: unknown,
+    opts: Record<string, unknown>,
     mode: 'read' | 'write',
-  ): Promise<string | { target: string; total_matches?: number } | { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } }> => {
+    prefix?: string,
+    label = 'target',
+  ): Promise<{ target: string; total_matches?: number }> {
+    const explicit = typeof target === 'string' && target.trim() ? target.trim() : '';
+    const locator = semanticLocatorFromOptions(opts, prefix);
+    if (explicit && locator) {
+      throw new StructuredBrowserFailure({
+        code: 'usage_error',
+        message: prefix
+          ? `Pass either <${label}> or --${prefix}-* semantic locator flags, not both.`
+          : 'Pass either <target> or semantic locator flags, not both.',
+      });
+    }
+    if (explicit) return { target: explicit };
+    if (!locator) {
+      throw new StructuredBrowserFailure({
+        code: 'usage_error',
+        message: prefix
+          ? `Missing ${label}. Pass a numeric ref/CSS selector, or --${prefix}-role/--${prefix}-name semantic flags.`
+          : 'Missing target. Pass a numeric ref/CSS selector, or semantic flags like --role button --name Submit.',
+      });
+    }
     const result = await page.evaluate(buildSemanticFindJs({ ...locator, limit: 6 })) as FindResult | FindError;
-    if (isFindError(result)) return result;
+    if (isFindError(result)) throw new StructuredBrowserFailure(result.error as unknown as Record<string, unknown>);
     if (mode === 'write' && result.matches_n !== 1) {
-      return {
-        error: {
-          code: 'semantic_ambiguous',
-          message: `Semantic locator matched ${result.matches_n} elements; write actions require a unique target.`,
-          hint: 'Add --name/--label/--text/--testid or use browser find with a narrower locator.',
-          matches_n: result.matches_n,
-          entries: result.entries,
-        },
-      };
+      throw new StructuredBrowserFailure({
+        code: 'semantic_ambiguous',
+        message: `Semantic locator matched ${result.matches_n} elements; write actions require a unique target.`,
+        hint: 'Add --name/--label/--text/--testid or use browser find with a narrower locator.',
+        matches_n: result.matches_n,
+        entries: result.entries,
+      });
     }
     const first = result.entries[0];
     if (!first) {
-      return {
-        error: {
-          code: 'semantic_not_found',
-          message: 'Semantic locator matched 0 elements',
-          hint: 'Try browser state, --source ax, or relax the semantic locator.',
-        },
-      };
+      throw new StructuredBrowserFailure({
+        code: 'semantic_not_found',
+        message: 'Semantic locator matched 0 elements',
+        hint: 'Try browser state, --source ax, or relax the semantic locator.',
+      });
     }
-    const target = String(first.ref);
-    if (mode === 'read') {
-      return {
-        target,
-        ...(result.matches_n > 1 ? { total_matches: result.matches_n } : {}),
-      };
-    }
-    return target;
-  };
+    return { target: String(first.ref), ...(mode === 'read' && result.matches_n > 1 ? { total_matches: result.matches_n } : {}) };
+  }
 
-  const semanticTargetFromOptions = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    opts: Record<string, unknown>,
-    mode: 'read' | 'write',
-  ): Promise<string | { target: string; total_matches?: number } | { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } } | null> => {
-    const locator = semanticLocatorFromOptions(opts);
-    if (!locator) return null;
-    return semanticTargetFromLocator(page, locator, mode);
-  };
-
-  const resolveExplicitOrSemanticTarget = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    target: unknown,
-    opts: Record<string, unknown>,
-    mode: 'read' | 'write',
-  ): Promise<string | { target: string; total_matches?: number } | { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } }> => {
-    const explicit = typeof target === 'string' && target.trim() ? target.trim() : '';
-    const hasSemantic = !!semanticLocatorFromOptions(opts);
-    if (explicit && hasSemantic) {
-      return {
-        error: {
-          code: 'usage_error',
-          message: 'Pass either <target> or semantic locator flags, not both.',
-        },
-      };
-    }
-    if (explicit) return explicit;
-    const semantic = await semanticTargetFromOptions(page, opts, mode);
-    if (semantic) return semantic;
-    return {
-      error: {
-        code: 'usage_error',
-        message: 'Missing target. Pass a numeric ref/CSS selector, or semantic flags like --role button --name Submit.',
-      },
-    };
-  };
-
-  const printTargetResolutionError = (
-    resolved: { error: { code: string; message: string; hint?: string; matches_n?: number; entries?: FindResult['entries'] } },
-  ): void => {
-    emitFailure(resolved.error, EXIT_CODES.USAGE_ERROR);
-  };
-
-  const resolveWriteTargetOrPrint = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    target: unknown,
-    opts: Record<string, unknown>,
-  ): Promise<string | null> => {
-    const resolvedTarget = await resolveExplicitOrSemanticTarget(page, target, opts, 'write');
-    if (typeof resolvedTarget === 'string') return resolvedTarget;
-    if ('error' in resolvedTarget) printTargetResolutionError(resolvedTarget);
-    return null;
-  };
-
-  const resolveWriteTargetAndValueOrPrint = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
+  async function resolveWriteTargetAndValue(
+    page: IPage,
     targetOrValue: unknown,
     value: unknown,
     opts: Record<string, unknown>,
     valueLabel: string,
-  ): Promise<{ target: string; value: string } | null> => {
+  ): Promise<{ target: string; value: string }> {
     const hasSemantic = !!semanticLocatorFromOptions(opts);
     if (hasSemantic && value !== undefined) {
-      printTargetResolutionError({
-        error: {
-          code: 'usage_error',
-          message: `When using semantic locator flags, pass only <${valueLabel}> as the positional argument.`,
-        },
+      throw new StructuredBrowserFailure({
+        code: 'usage_error',
+        message: `When using semantic locator flags, pass only <${valueLabel}> as the positional argument.`,
       });
-      return null;
     }
     const resolvedValue = hasSemantic ? targetOrValue : value;
     if (resolvedValue === undefined) {
-      printTargetResolutionError({
-        error: {
-          code: 'usage_error',
-          message: `Missing ${valueLabel}.`,
-          hint: hasSemantic
-            ? `With semantic locator flags, pass the ${valueLabel} as the only positional argument.`
-            : `Pass both a target and ${valueLabel}.`,
-        },
-      });
-      return null;
-    }
-    const resolvedTarget = await resolveWriteTargetOrPrint(page, hasSemantic ? undefined : targetOrValue, opts);
-    if (!resolvedTarget) return null;
-    return { target: resolvedTarget, value: String(resolvedValue) };
-  };
-
-  const resolvePrefixedWriteTargetOrPrint = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    target: unknown,
-    opts: Record<string, unknown>,
-    prefix: string,
-    label: string,
-  ): Promise<string | null> => {
-    const explicit = typeof target === 'string' && target.trim() ? target.trim() : '';
-    const locator = prefixedSemanticLocatorFromOptions(opts, prefix);
-    if (explicit && locator) {
-      printTargetResolutionError({
-        error: {
-          code: 'usage_error',
-          message: `Pass either <${label}> or --${prefix}-* semantic locator flags, not both.`,
-        },
-      });
-      return null;
-    }
-    if (explicit) return explicit;
-    if (locator) {
-      const resolved = await semanticTargetFromLocator(page, locator, 'write');
-      if (typeof resolved === 'string') return resolved;
-      if ('error' in resolved) printTargetResolutionError(resolved);
-      return null;
-    }
-    printTargetResolutionError({
-      error: {
+      throw new StructuredBrowserFailure({
         code: 'usage_error',
-        message: `Missing ${label}. Pass a numeric ref/CSS selector, or --${prefix}-role/--${prefix}-name semantic flags.`,
-      },
-    });
-    return null;
-  };
+        message: `Missing ${valueLabel}.`,
+        hint: hasSemantic
+          ? `With semantic locator flags, pass the ${valueLabel} as the only positional argument.`
+          : `Pass both a target and ${valueLabel}.`,
+      });
+    }
+    const { target } = await resolveTargetFromLocatorOrExplicit(page, hasSemantic ? undefined : targetOrValue, opts, 'write');
+    return { target, value: String(resolvedValue) };
+  }
 
   addBrowserTabOption(
     addSemanticLocatorOptions(browser.command('find'))
@@ -1250,38 +1113,15 @@ export function registerBrowserCommands(program: Command): Command {
         return;
       }
       if (opts.css && locator) {
-        emitFailure({
-          code: 'usage_error',
-          message: 'Pass either --css or semantic locator flags, not both.',
-        }, EXIT_CODES.USAGE_ERROR);
+        emitFailure({ code: 'usage_error', message: 'Pass either --css or semantic locator flags, not both.' }, EXIT_CODES.USAGE_ERROR);
         return;
       }
-      const limit = parseNthFlag(opts.limit);
-      if (limit && typeof limit === 'object' && 'error' in limit) {
-        emitFailure({ code: 'usage_error', message: limit.error.replace('--nth', '--limit') }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const textMax = parseNthFlag(opts.textMax);
-      if (textMax && typeof textMax === 'object' && 'error' in textMax) {
-        emitFailure({ code: 'usage_error', message: textMax.error.replace('--nth', '--text-max') }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
+      const limit = parseNonNegInt(opts.limit, '--limit') ?? undefined;
+      const textMax = parseNonNegInt(opts.textMax, '--text-max') ?? undefined;
       const result = await page.evaluate(
-        locator
-          ? buildSemanticFindJs({
-            ...locator,
-            limit: limit as number | null ?? undefined,
-            textMax: textMax as number | null ?? undefined,
-          })
-          : buildFindJs(opts.css, {
-            limit: limit as number | null ?? undefined,
-            textMax: textMax as number | null ?? undefined,
-          }),
+        locator ? buildSemanticFindJs({ ...locator, limit, textMax }) : buildFindJs(opts.css, { limit, textMax }),
       ) as FindResult | FindError;
-      if (isFindError(result)) {
-        emitFailure(result.error, EXIT_CODES.GENERIC_ERROR);
-        return;
-      }
+      if (isFindError(result)) { emitFailure(result.error, EXIT_CODES.GENERIC_ERROR); return; }
       emitResult(result);
     }));
 
@@ -1290,81 +1130,41 @@ export function registerBrowserCommands(program: Command): Command {
   const get = browser.command('get').description('Get page properties');
 
   addBrowserTabOption(get.command('title').description('Page title'))
-    .action(browserAction(async (page) => {
-      emitResult(await page.evaluate('document.title'));
-    }));
+    .action(browserAction(async (page) => emitResult(await page.evaluate('document.title'))));
 
   addBrowserTabOption(get.command('url').description('Current page URL'))
-    .action(browserAction(async (page) => {
-      emitResult(await page.getCurrentUrl?.() ?? await page.evaluate('location.href'));
+    .action(browserAction(async (page) => emitResult(await page.getCurrentUrl?.() ?? await page.evaluate('location.href'))));
+
+  for (const [name, evalJsFn, desc, field] of [
+    ['text', getTextResolvedJs, 'Element text content — JSON envelope {value, matches_n}', 'text'],
+    ['value', getValueResolvedJs, 'Input/textarea value — JSON envelope {value, matches_n}', 'value'],
+    ['attributes', getAttributesResolvedJs, 'Element attributes — JSON envelope {value, matches_n}', 'attributes'],
+  ] as const) {
+    addBrowserTabOption(
+      addSemanticLocatorOptions(get.command(name))
+        .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
+        .option('--nth <n>', 'Pick the nth match (0-based) when <target> is a multi-match CSS selector')
+        .description(desc),
+    ).action(browserAction(async (page, target, opts) => {
+      const { target: targetRef, total_matches } = await resolveTargetFromLocatorOrExplicit(page, target, opts ?? {}, 'read');
+      const resolveOpts = resolveNthOpts(opts?.nth);
+      const { matches_n, match_level } = await resolveRef(page, targetRef, {
+        firstOnMulti: resolveOpts.nth === undefined,
+        ...resolveOpts,
+      });
+      const raw = await page.evaluate(evalJsFn());
+      let value: unknown = raw ?? null;
+      if (field === 'attributes') {
+        try { value = raw == null ? {} : JSON.parse(String(raw)); } catch { value = raw; }
+      }
+      emitResult({
+        value,
+        matches_n,
+        match_level,
+        ...(total_matches && total_matches > 1 ? { total_matches } : {}),
+      });
     }));
-
-  // Read commands (`get text/value/attributes`) always emit a JSON envelope:
-  //
-  //   { value, matches_n }                           — success
-  //   { error: { code, message, hint, matches_n? } } — structured failure
-  //
-  // `<target>` accepts either a numeric ref (from `browser state`/`browser find`)
-  // or a CSS selector. On multi-match CSS, the first element wins and the real
-  // match count is exposed via `matches_n`; `--nth <n>` picks a specific one.
-  const runGetCommand = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    target: string | undefined,
-    opts: Record<string, unknown> & { nth?: string },
-    evalJs: string,
-    field: 'text' | 'value' | 'attributes',
-  ): Promise<void> => {
-    const resolvedTarget = await resolveExplicitOrSemanticTarget(page, target, opts, 'read');
-    if (typeof resolvedTarget !== 'string' && 'error' in resolvedTarget) {
-      emitFailure(resolvedTarget.error, EXIT_CODES.USAGE_ERROR);
-      return;
-    }
-    const targetRef = typeof resolvedTarget === 'string' ? resolvedTarget : resolvedTarget.target;
-    const totalMatches = typeof resolvedTarget === 'string' ? undefined : resolvedTarget.total_matches;
-    const nth = parseNthFlag(opts.nth);
-    if (nth && typeof nth === 'object' && 'error' in nth) {
-      emitFailure({ code: 'usage_error', message: nth.error }, EXIT_CODES.USAGE_ERROR);
-      return;
-    }
-    const { matches_n, match_level } = await resolveRef(page, targetRef, {
-      firstOnMulti: nth === null,
-      ...(typeof nth === 'number' ? { nth } : {}),
-    });
-    const raw = await page.evaluate(evalJs);
-    let value: unknown;
-    if (field === 'attributes') {
-      // getAttributesResolvedJs stringifies the attribute record — parse it back so
-      // the JSON envelope contains a real object rather than a nested JSON string.
-      try { value = raw == null ? {} : JSON.parse(String(raw)); }
-      catch { value = raw; }
-    } else {
-      value = raw ?? null;
-    }
-    emitResult({
-      value,
-      matches_n,
-      match_level,
-      ...(totalMatches && totalMatches > 1 ? { total_matches: totalMatches } : {}),
-    });
-  };
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(get.command('text'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'Pick the nth match (0-based) when <target> is a multi-match CSS selector')
-      .description('Element text content — JSON envelope {value, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) =>
-      runGetCommand(page, target, opts ?? {}, getTextResolvedJs(), 'text')));
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(get.command('value'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'Pick the nth match (0-based) when <target> is a multi-match CSS selector')
-      .description('Input/textarea value — JSON envelope {value, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) =>
-      runGetCommand(page, target, opts ?? {}, getValueResolvedJs(), 'value')));
+  }
 
   addBrowserTabOption(
     get.command('html')
@@ -1382,327 +1182,197 @@ export function registerBrowserCommands(program: Command): Command {
         emitFailure({ code: 'invalid_format', message: `--as must be "html" or "json", got "${opts.as}"` }, EXIT_CODES.USAGE_ERROR);
         return;
       }
-
-      // `--max` is validated up-front (before touching the page) so a bad value
-      // gets the same structured error regardless of selector/format path.
-      const rawMax = String(opts.max ?? '0');
-      if (!/^\d+$/.test(rawMax)) {
-        emitFailure({ code: 'invalid_max', message: `--max must be a non-negative integer, got "${opts.max}"` }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const max = Number.parseInt(rawMax, 10);
+      const max = parseNonNegInt(opts.max ?? '0', '--max', 'invalid_max') ?? 0;
 
       if (format === 'json') {
-        const parseBudget = (flag: string, value: unknown): number | null | { error: string } => {
-          const raw = value === undefined || value === null ? '' : String(value);
-          if (raw === '') return null;
-          if (!/^\d+$/.test(raw)) return { error: `${flag} must be a non-negative integer, got "${raw}"` };
-          return Number.parseInt(raw, 10);
-        };
-        const depth = parseBudget('--depth', opts.depth);
-        const childrenMax = parseBudget('--children-max', opts.childrenMax);
-        const textMax = parseBudget('--text-max', opts.textMax);
-        for (const budget of [depth, childrenMax, textMax]) {
-          if (budget && typeof budget === 'object' && 'error' in budget) {
-            emitFailure({ code: 'invalid_budget', message: budget.error }, EXIT_CODES.USAGE_ERROR);
-            return;
-          }
-        }
-        const js = buildHtmlTreeJs({
+        const result = await page.evaluate(buildHtmlTreeJs({
           selector: opts.selector ?? null,
-          depth: depth as number | null,
-          childrenMax: childrenMax as number | null,
-          textMax: textMax as number | null,
-        });
-        const result = await page.evaluate(js) as HtmlTreeResult | { selector: string; invalidSelector: true; reason: string } | null;
+          depth: parseNonNegInt(opts.depth, '--depth', 'invalid_budget'),
+          childrenMax: parseNonNegInt(opts.childrenMax, '--children-max', 'invalid_budget'),
+          textMax: parseNonNegInt(opts.textMax, '--text-max', 'invalid_budget'),
+        })) as HtmlTreeResult | { selector: string; invalidSelector: true; reason: string } | null;
         if (result && typeof result === 'object' && 'invalidSelector' in result && result.invalidSelector) {
-          emitFailure({ code: 'invalid_selector', message: `Selector "${opts.selector}" is not a valid CSS selector: ${result.reason}` }, EXIT_CODES.USAGE_ERROR);
-          return;
+          throw new StructuredBrowserFailure({ code: 'invalid_selector', message: `Selector "${opts.selector}" is not a valid CSS selector: ${result.reason}` });
         }
         const ok = result as HtmlTreeResult | null;
         if (!ok || ok.matched === 0) {
-          emitFailure({
+          throw new StructuredBrowserFailure({
             code: 'selector_not_found',
-            message: opts.selector
-              ? `Selector "${opts.selector}" matched 0 elements.`
-              : 'Page has no documentElement.',
-          }, EXIT_CODES.USAGE_ERROR);
-          return;
+            message: opts.selector ? `Selector "${opts.selector}" matched 0 elements.` : 'Page has no documentElement.',
+          });
         }
         emitResult(ok);
         return;
       }
 
-      // Raw HTML path — unbounded by default; --max optionally caps with a visible marker.
-      // Selector lookup is wrapped in try/catch inside page context so an invalid
-      // selector returns a structured signal instead of throwing through page.evaluate.
       const sel = opts.selector ? JSON.stringify(opts.selector) : 'null';
       const rawResult = await page.evaluate(
         `(() => {
           const s = ${sel};
           if (s) {
-            try {
-              const el = document.querySelector(s);
-              return { kind: 'ok', html: el ? el.outerHTML : null };
-            } catch (e) {
-              return { kind: 'invalid_selector', reason: (e && e.message) || String(e) };
-            }
+            try { const el = document.querySelector(s); return { kind: 'ok', html: el ? el.outerHTML : null }; }
+            catch (e) { return { kind: 'invalid_selector', reason: (e && e.message) || String(e) }; }
           }
           return { kind: 'ok', html: document.documentElement ? document.documentElement.outerHTML : null };
         })()`,
       ) as { kind: 'ok'; html: string | null } | { kind: 'invalid_selector'; reason: string };
 
       if (rawResult.kind === 'invalid_selector') {
-        emitFailure({ code: 'invalid_selector', message: `Selector "${opts.selector}" is not a valid CSS selector: ${rawResult.reason}` }, EXIT_CODES.USAGE_ERROR);
-        return;
+        throw new StructuredBrowserFailure({ code: 'invalid_selector', message: `Selector "${opts.selector}" is not a valid CSS selector: ${rawResult.reason}` });
       }
-      const html = rawResult.html;
-
-      if (html === null) {
-        if (opts.selector) {
-          emitFailure({ code: 'selector_not_found', message: `Selector "${opts.selector}" matched 0 elements.` }, EXIT_CODES.USAGE_ERROR);
-          return;
-        }
+      if (rawResult.html === null) {
+        if (opts.selector) throw new StructuredBrowserFailure({ code: 'selector_not_found', message: `Selector "${opts.selector}" matched 0 elements.` });
         emitResult('(empty)');
         return;
       }
-      if (max > 0 && html.length > max) {
-        emitResult(`<!-- opencli: truncated ${max} of ${html.length} chars; re-run without --max (or --max 0) for full -->\n${html.slice(0, max)}`);
-        return;
-      }
-      emitResult(html);
+      emitResult(max > 0 && rawResult.html.length > max
+        ? `<!-- opencli: truncated ${max} of ${rawResult.html.length} chars; re-run without --max (or --max 0) for full -->\n${rawResult.html.slice(0, max)}`
+        : rawResult.html);
     }));
 
-  addBrowserTabOption(
-    addSemanticLocatorOptions(get.command('attributes'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'Pick the nth match (0-based) when <target> is a multi-match CSS selector')
-      .description('Element attributes — JSON envelope {value, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) =>
-      runGetCommand(page, target, opts ?? {}, getAttributesResolvedJs(), 'attributes')));
-
   // ── Interact ──
-  //
-  // Write commands (`click/type/select`) share the same `<target>` contract
-  // as the read commands but *reject* multi-match CSS as `selector_ambiguous`
-  // unless the caller passes `--nth <n>`. That asymmetry is intentional:
-  // clicking "one of three buttons" at random is almost never what the agent
-  // meant. Every branch emits a JSON envelope on stdout; error envelopes go
-  // through the unified TargetError handler in browserAction.
 
-  /**
-   * Parse the `--nth` flag and convert it to `ResolveOptions`.
-   * Returns `{ error }` when the flag was malformed (so the command can
-   * print the structured usage error and exit) or `{ opts }` to feed
-   * into resolveRef / page.click / page.typeText.
-   */
-  function nthToResolveOpts(raw: unknown): { error: string } | { opts: ResolveOptions } {
-    const parsed = parseNthFlag(raw);
-    if (parsed && typeof parsed === 'object' && 'error' in parsed) return parsed;
-    if (typeof parsed === 'number') return { opts: { nth: parsed } };
-    return { opts: {} };
-  }
-
-  function resolveUploadFilePaths(rawFiles: unknown): { files: string[] } | { error: { code: string; message: string; hint?: string } } {
+  function resolveUploadFilePaths(rawFiles: unknown): string[] {
     const inputs = Array.isArray(rawFiles) ? rawFiles : [];
     if (inputs.length === 0) {
-      return {
-        error: {
-          code: 'usage_error',
-          message: 'At least one file path is required.',
-          hint: 'Example: opencli browser upload "input[type=file]" ./receipt.pdf',
-        },
-      };
+      throw new StructuredBrowserFailure({
+        code: 'usage_error',
+        message: 'At least one file path is required.',
+        hint: 'Example: opencli browser upload "input[type=file]" ./receipt.pdf',
+      });
     }
-    const files: string[] = [];
-    for (const input of inputs) {
+    return inputs.map((input) => {
       const raw = String(input);
-      const expanded = raw === '~' || raw.startsWith(`~${path.sep}`)
-        ? path.join(os.homedir(), raw.slice(2))
-        : raw;
-      const resolved = path.resolve(expanded);
-      if (!fs.existsSync(resolved)) {
-        return { error: { code: 'file_not_found', message: `File not found: ${resolved}` } };
-      }
-      const stat = fs.statSync(resolved);
-      if (!stat.isFile()) {
-        return { error: { code: 'not_a_file', message: `Not a regular file: ${resolved}` } };
-      }
-      files.push(resolved);
-    }
-    return { files };
+      const resolved = path.resolve(raw === '~' || raw.startsWith(`~${path.sep}`) ? path.join(os.homedir(), raw.slice(2)) : raw);
+      if (!fs.existsSync(resolved)) throw new StructuredBrowserFailure({ code: 'file_not_found', message: `File not found: ${resolved}` });
+      if (!fs.statSync(resolved).isFile()) throw new StructuredBrowserFailure({ code: 'not_a_file', message: `Not a regular file: ${resolved}` });
+      return resolved;
+    });
   }
 
-  function parseResolveFlag(raw: unknown, flag: string): { error: string } | { opts: ResolveOptions } {
-    const parsed = parseNthFlag(raw);
-    if (parsed && typeof parsed === 'object' && 'error' in parsed) {
-      return { error: parsed.error.replace('--nth', flag) };
-    }
-    if (typeof parsed === 'number') return { opts: { nth: parsed } };
-    return { opts: {} };
+  function registerTargetCommand(
+    name: string,
+    desc: string,
+    nthDesc: string,
+    run: (page: IPage, resolvedTarget: string, resolveOpts: ResolveOptions) => Promise<void>,
+  ): void {
+    addBrowserTabOption(
+      addSemanticLocatorOptions(browser.command(name))
+        .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
+        .option('--nth <n>', nthDesc)
+        .description(desc),
+    ).action(browserAction(async (page, target, opts) => {
+      const { target: resolvedTarget } = await resolveTargetFromLocatorOrExplicit(page, target, opts ?? {}, 'write');
+      await run(page, resolvedTarget, resolveNthOpts(opts?.nth));
+    }));
   }
 
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('click'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Click element — JSON envelope {clicked, target, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) => {
-      const resolvedTarget = await resolveExplicitOrSemanticTarget(page, target, opts ?? {}, 'write');
-      if (typeof resolvedTarget !== 'string' && 'error' in resolvedTarget) {
-        emitFailure(resolvedTarget.error, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const clickTarget = typeof resolvedTarget === 'string' ? resolvedTarget : resolvedTarget.target;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const { matches_n, match_level, click_method, hit, retargeted } = await page.click(clickTarget, parsed.opts);
+  registerTargetCommand(
+    'click',
+    'Click element — JSON envelope {clicked, target, matches_n}',
+    'When <target> is a multi-match CSS selector, pick the nth match (0-based)',
+    async (page, resolvedTarget, resolveOpts) => {
+      const { matches_n, match_level, click_method, hit, retargeted } = await page.click(resolvedTarget, resolveOpts);
       emitResult({
-        clicked: true, target: clickTarget, matches_n, match_level,
+        clicked: true, target: resolvedTarget, matches_n, match_level,
         ...(click_method && { click_method }),
         ...(hit && { hit }),
         ...(retargeted && { retargeted }),
       });
-    }));
+    },
+  );
 
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('type'))
-      .argument('[targetOrText]', 'Numeric ref/CSS target, or text when using --role/--name/etc.')
-      .argument('[text]', 'Text to type')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Click element, then type text — JSON envelope {typed, text, target, matches_n, autocomplete}'),
-  )
-    .action(browserAction(async (page, targetOrText, text, opts) => {
-      const resolved = await resolveWriteTargetAndValueOrPrint(page, targetOrText, text, opts ?? {}, 'text');
-      if (!resolved) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      // Click first (focuses the field), wait briefly, then type.
-      await page.click(resolved.target, parsed.opts);
+  registerTargetCommand(
+    'hover',
+    'Move the mouse over an element — JSON envelope {hovered, target, matches_n}',
+    'When <target> is a multi-match CSS selector, pick the nth match (0-based)',
+    async (page, resolvedTarget, resolveOpts) => {
+      if (typeof page.hover !== 'function') throw new Error('browser hover is not supported by this browser backend');
+      const { matches_n, match_level } = await page.hover(resolvedTarget, resolveOpts);
+      emitResult({ hovered: true, target: resolvedTarget, matches_n, match_level });
+    },
+  );
+
+  registerTargetCommand(
+    'focus',
+    'Focus an element — JSON envelope {focused, target, matches_n}',
+    'When <target> is a multi-match CSS selector, pick the nth match (0-based)',
+    async (page, resolvedTarget, resolveOpts) => {
+      if (typeof page.focus !== 'function') throw new Error('browser focus is not supported by this browser backend');
+      const { focused, matches_n, match_level } = await page.focus(resolvedTarget, resolveOpts);
+      emitResult({ focused, target: resolvedTarget, matches_n, match_level });
+    },
+  );
+
+  registerTargetCommand(
+    'dblclick',
+    'Double-click element — JSON envelope {dblclicked, target, matches_n}',
+    'When <target> is a multi-match CSS selector, pick the nth match (0-based)',
+    async (page, resolvedTarget, resolveOpts) => {
+      if (typeof page.dblClick !== 'function') throw new Error('browser dblclick is not supported by this browser backend');
+      const { matches_n, match_level } = await page.dblClick(resolvedTarget, resolveOpts);
+      emitResult({ dblclicked: true, target: resolvedTarget, matches_n, match_level });
+    },
+  );
+
+  for (const [cmdName, checked, desc] of [
+    ['check', true, 'Ensure a checkbox/radio/aria-checked control is checked — JSON envelope {checked, changed, target, matches_n}'],
+    ['uncheck', false, 'Ensure a checkbox/aria-checked control is unchecked — JSON envelope {checked, changed, target, matches_n}'],
+  ] as const) {
+    registerTargetCommand(
+      cmdName,
+      desc,
+      'When <target> is a multi-match CSS selector, pick the nth match (0-based)',
+      async (page, resolvedTarget, resolveOpts) => {
+        if (typeof page.setChecked !== 'function') throw new Error(`browser ${cmdName} is not supported by this browser backend`);
+        const result = await page.setChecked(resolvedTarget, checked, resolveOpts);
+        emitResult({
+          checked: result.checked,
+          changed: result.changed,
+          target: resolvedTarget,
+          matches_n: result.matches_n,
+          match_level: result.match_level,
+          ...(result.kind ? { kind: result.kind } : {}),
+        });
+      },
+    );
+  }
+
+  function registerTargetValueCommand(
+    name: string,
+    targetArg: string,
+    targetHelp: string,
+    valArg: string,
+    valHelp: string,
+    valueLabel: string,
+    desc: string,
+    run: (page: IPage, target: string, value: string, resolveOpts: ResolveOptions) => Promise<void>,
+  ): void {
+    addBrowserTabOption(
+      addSemanticLocatorOptions(browser.command(name))
+        .argument(targetArg, targetHelp)
+        .argument(valArg, valHelp)
+        .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
+        .description(desc),
+    ).action(browserAction(async (page, targetOrVal, val, opts) => {
+      const resolved = await resolveWriteTargetAndValue(page, targetOrVal, val, opts ?? {}, valueLabel);
+      await run(page, resolved.target, resolved.value, resolveNthOpts(opts?.nth));
+    }));
+  }
+
+  registerTargetValueCommand(
+    'type', '[targetOrText]', 'Numeric ref/CSS target, or text when using --role/--name/etc.',
+    '[text]', 'Text to type', 'text',
+    'Click element, then type text — JSON envelope {typed, text, target, matches_n, autocomplete}',
+    async (page, target, value, resolveOpts) => {
+      await page.click(target, resolveOpts);
       await page.wait(0.3);
-      const { matches_n, match_level } = await page.typeText(resolved.target, resolved.value, parsed.opts);
-      // __resolved is already set by the resolver call inside page.typeText
+      const { matches_n, match_level } = await page.typeText(target, value, resolveOpts);
       const isAutocomplete = await page.evaluate(isAutocompleteResolvedJs()) as boolean;
       if (isAutocomplete) await page.wait(0.4);
-      emitResult({
-        typed: true,
-        text: resolved.value,
-        target: resolved.target,
-        matches_n,
-        match_level,
-        autocomplete: !!isAutocomplete,
-      });
-    }));
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('hover'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Move the mouse over an element — JSON envelope {hovered, target, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) => {
-      if (typeof page.hover !== 'function') throw new Error('browser hover is not supported by this browser backend');
-      const resolvedTarget = await resolveWriteTargetOrPrint(page, target, opts ?? {});
-      if (!resolvedTarget) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const { matches_n, match_level } = await page.hover(resolvedTarget, parsed.opts);
-      emitResult({ hovered: true, target: resolvedTarget, matches_n, match_level });
-    }));
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('focus'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Focus an element — JSON envelope {focused, target, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) => {
-      if (typeof page.focus !== 'function') throw new Error('browser focus is not supported by this browser backend');
-      const resolvedTarget = await resolveWriteTargetOrPrint(page, target, opts ?? {});
-      if (!resolvedTarget) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const { focused, matches_n, match_level } = await page.focus(resolvedTarget, parsed.opts);
-      emitResult({ focused, target: resolvedTarget, matches_n, match_level });
-    }));
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('dblclick'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Double-click element — JSON envelope {dblclicked, target, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) => {
-      if (typeof page.dblClick !== 'function') throw new Error('browser dblclick is not supported by this browser backend');
-      const resolvedTarget = await resolveWriteTargetOrPrint(page, target, opts ?? {});
-      if (!resolvedTarget) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const { matches_n, match_level } = await page.dblClick(resolvedTarget, parsed.opts);
-      emitResult({ dblclicked: true, target: resolvedTarget, matches_n, match_level });
-    }));
-
-  const runCheckCommand = async (
-    page: Awaited<ReturnType<typeof getBrowserPage>>,
-    target: unknown,
-    opts: Record<string, unknown>,
-    checked: boolean,
-  ): Promise<void> => {
-    if (typeof page.setChecked !== 'function') throw new Error(`browser ${checked ? 'check' : 'uncheck'} is not supported by this browser backend`);
-    const resolvedTarget = await resolveWriteTargetOrPrint(page, target, opts);
-    if (!resolvedTarget) return;
-    const parsed = nthToResolveOpts(opts?.nth);
-    if ('error' in parsed) {
-      emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-      return;
-    }
-    const result = await page.setChecked(resolvedTarget, checked, parsed.opts);
-    emitResult({
-      checked: result.checked,
-      changed: result.changed,
-      target: resolvedTarget,
-      matches_n: result.matches_n,
-      match_level: result.match_level,
-      ...(result.kind ? { kind: result.kind } : {}),
-    });
-  };
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('check'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Ensure a checkbox/radio/aria-checked control is checked — JSON envelope {checked, changed, target, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) => {
-      await runCheckCommand(page, target, opts ?? {}, true);
-    }));
-
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('uncheck'))
-      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Ensure a checkbox/aria-checked control is unchecked — JSON envelope {checked, changed, target, matches_n}'),
-  )
-    .action(browserAction(async (page, target, opts) => {
-      await runCheckCommand(page, target, opts ?? {}, false);
-    }));
+      emitResult({ typed: true, text: value, target, matches_n, match_level, autocomplete: !!isAutocomplete });
+    },
+  );
 
   addBrowserTabOption(
     addSemanticLocatorOptions(browser.command('upload'))
@@ -1714,31 +1384,16 @@ export function registerBrowserCommands(program: Command): Command {
     .action(browserAction(async (page, targetOrFile, files, opts) => {
       if (typeof page.uploadFiles !== 'function') throw new Error('browser upload is not supported by this browser backend');
       const hasSemantic = !!semanticLocatorFromOptions(opts ?? {});
-      const target = hasSemantic ? undefined : targetOrFile;
-      const resolvedTarget = await resolveWriteTargetOrPrint(page, target, opts ?? {});
-      if (!resolvedTarget) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
+      const { target: resolvedTarget } = await resolveTargetFromLocatorOrExplicit(page, hasSemantic ? undefined : targetOrFile, opts ?? {}, 'write');
+      const resolveOpts = resolveNthOpts(opts?.nth);
       const rawFiles = hasSemantic
         ? [targetOrFile, ...(Array.isArray(files) ? files : [])].filter((value) => value !== undefined)
         : files;
-      const resolvedFiles = resolveUploadFilePaths(rawFiles);
-      if ('error' in resolvedFiles) {
-        emitFailure(resolvedFiles.error, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const result = await page.uploadFiles(resolvedTarget, resolvedFiles.files, parsed.opts);
-      emitResult(result);
+      emitResult(await page.uploadFiles(resolvedTarget, resolveUploadFilePaths(rawFiles), resolveOpts));
     }));
 
   addBrowserTabOption(
-    addPrefixedSemanticLocatorOptions(
-      addPrefixedSemanticLocatorOptions(browser.command('drag'), 'from'),
-      'to',
-    )
+    addSemanticLocatorOptions(addSemanticLocatorOptions(browser.command('drag'), 'from'), 'to')
       .argument('[source]', 'Numeric ref/CSS selector to drag from, or omit with --from-role/--from-name/etc.')
       .argument('[target]', 'Numeric ref/CSS selector to drop onto, or omit with --to-role/--to-name/etc.')
       .option('--from-nth <n>', 'When <source> is a multi-match CSS selector, pick the nth match (0-based)')
@@ -1747,77 +1402,40 @@ export function registerBrowserCommands(program: Command): Command {
   )
     .action(browserAction(async (page, source, target, opts) => {
       if (typeof page.drag !== 'function') throw new Error('browser drag is not supported by this browser backend');
-      const resolvedSource = await resolvePrefixedWriteTargetOrPrint(page, source, opts ?? {}, 'from', 'source');
-      if (!resolvedSource) return;
-      const resolvedTarget = await resolvePrefixedWriteTargetOrPrint(page, target, opts ?? {}, 'to', 'target');
-      if (!resolvedTarget) return;
-      const from = parseResolveFlag(opts?.fromNth, '--from-nth');
-      if ('error' in from) {
-        emitFailure({ code: 'usage_error', message: from.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const to = parseResolveFlag(opts?.toNth, '--to-nth');
-      if ('error' in to) {
-        emitFailure({ code: 'usage_error', message: to.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const result = await page.drag(resolvedSource, resolvedTarget, { from: from.opts, to: to.opts });
-      emitResult(result);
+      const { target: resolvedSource } = await resolveTargetFromLocatorOrExplicit(page, source, opts ?? {}, 'write', 'from', 'source');
+      const { target: resolvedTarget } = await resolveTargetFromLocatorOrExplicit(page, target, opts ?? {}, 'write', 'to', 'target');
+      emitResult(await page.drag(resolvedSource, resolvedTarget, {
+        from: resolveNthOpts(opts?.fromNth, '--from-nth'),
+        to: resolveNthOpts(opts?.toNth, '--to-nth'),
+      }));
     }));
 
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('fill'))
-      .argument('[targetOrText]', 'Numeric ref/CSS target, or text when using --role/--name/etc.')
-      .argument('[text]', 'Text to set exactly')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Set input/textarea/contenteditable text exactly and verify the value — JSON envelope {filled, verified, text, actual}'),
-  )
-    .action(browserAction(async (page, targetOrText, text, opts) => {
-      const resolved = await resolveWriteTargetAndValueOrPrint(page, targetOrText, text, opts ?? {}, 'text');
-      if (!resolved) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
+  registerTargetValueCommand(
+    'fill', '[targetOrText]', 'Numeric ref/CSS target, or text when using --role/--name/etc.',
+    '[text]', 'Text to set exactly', 'text',
+    'Set input/textarea/contenteditable text exactly and verify the value — JSON envelope {filled, verified, text, actual}',
+    async (page, target, value, resolveOpts) => {
+      const result = await page.fillText(target, value, resolveOpts);
+      if (!result.verified) {
+        emitFailure({ code: 'value_mismatch', message: 'The input did not retain the requested value.', expected: value, actual: result.actual });
         return;
       }
-      const result = await page.fillText(resolved.target, resolved.value, parsed.opts);
-      if (!result.verified) { emitFailure({ code: 'value_mismatch', message: 'The input did not retain the requested value.', expected: resolved.value, actual: result.actual }); return; }
       emitResult({
-        filled: result.filled,
-        verified: result.verified,
-        target: resolved.target,
-        text: resolved.value,
-        actual: result.actual,
-        length: result.length,
-        matches_n: result.matches_n,
-        match_level: result.match_level,
+        filled: result.filled, verified: result.verified, target, text: value,
+        actual: result.actual, length: result.length, matches_n: result.matches_n, match_level: result.match_level,
         ...(result.mode ? { mode: result.mode } : {}),
       });
-    }));
+    },
+  );
 
-  addBrowserTabOption(
-    addSemanticLocatorOptions(browser.command('select'))
-      .argument('[targetOrOption]', 'Numeric ref/CSS target, or option text when using --role/--name/etc.')
-      .argument('[option]', 'Option text (or value) to select')
-      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
-      .description('Select dropdown option — JSON envelope {selected, target, matches_n}'),
-  )
-    .action(browserAction(async (page, targetOrOption, option, opts) => {
-      const resolved = await resolveWriteTargetAndValueOrPrint(page, targetOrOption, option, opts ?? {}, 'option');
-      if (!resolved) return;
-      const parsed = nthToResolveOpts(opts?.nth);
-      if ('error' in parsed) {
-        emitFailure({ code: 'usage_error', message: parsed.error }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const { matches_n, match_level } = await resolveRef(page, resolved.target, parsed.opts);
-      const result = await page.evaluate(selectResolvedJs(resolved.value)) as
-        | { error?: string; selected?: string; available?: string[] }
-        | null;
+  registerTargetValueCommand(
+    'select', '[targetOrOption]', 'Numeric ref/CSS target, or option text when using --role/--name/etc.',
+    '[option]', 'Option text (or value) to select', 'option',
+    'Select dropdown option — JSON envelope {selected, target, matches_n}',
+    async (page, target, value, resolveOpts) => {
+      const { matches_n, match_level } = await resolveRef(page, target, resolveOpts);
+      const result = await page.evaluate(selectResolvedJs(value)) as { error?: string; selected?: string; available?: string[] } | null;
       if (result?.error) {
-        // The select-specific "Not a <select>" / "Option not found" errors
-        // are domain-level failures — emit a structured envelope so agents
-        // can branch on code rather than scrape a log line.
         emitFailure({
           code: result.error === 'Not a <select>' ? 'not_a_select' : 'option_not_found',
           message: result.error,
@@ -1826,13 +1444,9 @@ export function registerBrowserCommands(program: Command): Command {
         }, EXIT_CODES.GENERIC_ERROR);
         return;
       }
-      emitResult({
-        selected: result?.selected ?? resolved.value,
-        target: resolved.target,
-        matches_n,
-        match_level,
-      });
-    }));
+      emitResult({ selected: result?.selected ?? value, target, matches_n, match_level });
+    },
+  );
 
   addBrowserTabOption(browser.command('keys').argument('<key>', 'Key to press (Enter, Escape, Tab, Control+a)'))
     .description('Press keyboard key')
@@ -1845,50 +1459,29 @@ export function registerBrowserCommands(program: Command): Command {
     .command('dialog')
     .description('Handle a blocking JavaScript alert/confirm/prompt dialog');
 
+  async function runDialogAction(page: IPage, accept: boolean, text?: string): Promise<void> {
+    if (!page.handleJavaScriptDialog) {
+      throw new Error('This browser session does not support JavaScript dialog handling');
+    }
+    try {
+      await page.handleJavaScriptDialog(accept, text);
+    } catch (err) {
+      if (getErrorMessage(err).toLowerCase().includes('no dialog')) {
+        throw new StructuredBrowserFailure({ code: 'no_javascript_dialog', message: 'No JavaScript dialog is currently open.' });
+      }
+      throw err;
+    }
+    emitResult({ handled: true, action: accept ? 'accept' : 'dismiss', ...(accept && text !== undefined ? { text } : {}) });
+  }
+
   addBrowserTabOption(browserDialog.command('accept')
     .option('--text <text>', 'Prompt text to submit for prompt() dialogs')
     .description('Accept the currently open JavaScript dialog'))
-    .action(browserAction(async (page, opts?: { text?: string }) => {
-      if (!page.handleJavaScriptDialog) {
-        throw new Error('This browser session does not support JavaScript dialog handling');
-      }
-      try {
-        await page.handleJavaScriptDialog(true, opts?.text);
-      } catch (err) {
-        const message = getErrorMessage(err);
-        if (message.toLowerCase().includes('no dialog')) {
-          emitFailure({
-            code: 'no_javascript_dialog',
-            message: 'No JavaScript dialog is currently open.',
-          }, EXIT_CODES.USAGE_ERROR);
-          return;
-        }
-        throw err;
-      }
-      emitResult({ handled: true, action: 'accept', ...(opts?.text !== undefined && { text: opts.text }) });
-    }));
+    .action(browserAction(async (page, opts?: { text?: string }) => runDialogAction(page, true, opts?.text)));
 
   addBrowserTabOption(browserDialog.command('dismiss')
     .description('Dismiss the currently open JavaScript dialog'))
-    .action(browserAction(async (page) => {
-      if (!page.handleJavaScriptDialog) {
-        throw new Error('This browser session does not support JavaScript dialog handling');
-      }
-      try {
-        await page.handleJavaScriptDialog(false);
-      } catch (err) {
-        const message = getErrorMessage(err);
-        if (message.toLowerCase().includes('no dialog')) {
-          emitFailure({
-            code: 'no_javascript_dialog',
-            message: 'No JavaScript dialog is currently open.',
-          }, EXIT_CODES.USAGE_ERROR);
-          return;
-        }
-        throw err;
-      }
-      emitResult({ handled: true, action: 'dismiss' });
-    }));
+    .action(browserAction(async (page) => runDialogAction(page, false)));
 
   // ── Wait commands ──
 
@@ -1922,10 +1515,7 @@ export function registerBrowserCommands(program: Command): Command {
           emitFailure(`Invalid regex "${value}": ${err instanceof Error ? err.message : String(err)}`, EXIT_CODES.USAGE_ERROR);
           return;
         }
-        const hasSessionCapture = await page.startNetworkCapture?.() ?? false;
-        if (!hasSessionCapture) {
-          try { await page.evaluate(NETWORK_INTERCEPTOR_JS); } catch { /* non-fatal */ }
-        }
+        await ensureNetworkCapture(page);
         await captureNetworkItems(page);
         const deadline = Date.now() + timeout;
         const pollMs = 400;
@@ -2012,18 +1602,8 @@ export function registerBrowserCommands(program: Command): Command {
       .description('Extract page content as markdown, paragraph-aware chunks for long pages'),
   )
     .action(browserAction(async (page, opts) => {
-      const rawChunk = String(opts.chunkSize ?? '20000');
-      if (!/^\d+$/.test(rawChunk) || Number.parseInt(rawChunk, 10) <= 0) {
-        emitFailure({ code: 'invalid_chunk_size', message: `--chunk-size must be a positive integer, got "${opts.chunkSize}"` }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const rawStart = String(opts.start ?? '0');
-      if (!/^\d+$/.test(rawStart)) {
-        emitFailure({ code: 'invalid_start', message: `--start must be a non-negative integer, got "${opts.start}"` }, EXIT_CODES.USAGE_ERROR);
-        return;
-      }
-      const chunkSize = Number.parseInt(rawChunk, 10);
-      const start = Number.parseInt(rawStart, 10);
+      const chunkSize = parseNonNegInt(opts.chunkSize ?? '20000', '--chunk-size', 'invalid_chunk_size', { positive: true })!;
+      const start = parseNonNegInt(opts.start ?? '0', '--start', 'invalid_start')!;
       const selector = typeof opts.selector === 'string' && opts.selector.length > 0 ? opts.selector : null;
 
       const { buildExtractHtmlJs, runExtractFromHtml } = await import('../browser/extract.js');
@@ -2088,16 +1668,7 @@ export function registerBrowserCommands(program: Command): Command {
       const cacheScope = getPageScope(page);
       const hasDetail = typeof opts.detail === 'string' && opts.detail.length > 0;
       const hasFilter = typeof opts.filter === 'string';
-      const sinceMs = parseDurationMs(opts.since, 'since');
-      const untilMs = parseDurationMs(opts.until, 'until');
-      if (sinceMs && typeof sinceMs === 'object') {
-        emitNetworkError('invalid_since', sinceMs.error);
-        return;
-      }
-      if (untilMs && typeof untilMs === 'object') {
-        emitNetworkError('invalid_until', untilMs.error);
-        return;
-      }
+      const { sinceMs, untilMs } = parseTimeWindowOrThrow(opts, EXIT_CODES.GENERIC_ERROR);
 
       // --detail and --filter do different things (one request by key vs. narrow
       // the list by shape), don't compose, and combining them has no sensible
@@ -2145,12 +1716,7 @@ export function registerBrowserCommands(program: Command): Command {
           });
           return;
         }
-        const rawMaxBody = String(opts.maxBody ?? '0');
-        if (!/^\d+$/.test(rawMaxBody)) {
-          emitNetworkError('invalid_max_body', `--max-body must be a non-negative integer, got "${opts.maxBody}"`);
-          return;
-        }
-        const maxBody = Number.parseInt(rawMaxBody, 10);
+        const maxBody = parseNonNegInt(opts.maxBody ?? '0', '--max-body', 'invalid_max_body')!;
 
         // Body shape/source:
         // - If capture already truncated it (entry.body_truncated), the body is a string.
@@ -2188,9 +1754,7 @@ export function registerBrowserCommands(program: Command): Command {
       }
 
       if (opts.follow) {
-        if (!await page.startNetworkCapture?.()) {
-          try { await page.evaluate(NETWORK_INTERCEPTOR_JS); } catch { /* non-fatal */ }
-        }
+        await ensureNetworkCapture(page);
         while (true) {
           const rawItems = await captureNetworkItems(page).catch((err) => {
             emitNetworkError('capture_failed', `Could not read network capture: ${(err as Error).message}`);
@@ -2199,8 +1763,7 @@ export function registerBrowserCommands(program: Command): Command {
           let items = opts.all ? rawItems : filterNetworkItems(rawItems);
           items = filterByTimeWindow(items, { sinceMs, untilMs });
           if (opts.failed) items = items.filter((item) => item.status === 0 || item.status >= 400);
-          const keyed = assignKeys(items);
-          for (const item of keyed) {
+          for (const item of assignKeys(items)) {
             emitResult({
               key: item.key,
               timestamp: toIsoTimestamp(item.timestamp),
@@ -2228,12 +1791,7 @@ export function registerBrowserCommands(program: Command): Command {
       let selectedRaw = filterByTimeWindow(rawItems, { sinceMs, untilMs });
       if (opts.failed) selectedRaw = selectedRaw.filter((item) => item.status === 0 || item.status >= 400);
 
-      // The live CDP buffer is a destructive drain. Assign keys and persist
-      // the selected raw batch before applying display-only MIME/static/shape
-      // filters, otherwise a default call permanently destroys RSC and other
-      // non-standard responses before a later --all / --detail can inspect it.
-      const keyed = assignKeys(selectedRaw);
-      let cacheEntries: CachedNetworkEntry[] = keyed.map((it) => ({
+      let cacheEntries: CachedNetworkEntry[] = assignKeys(selectedRaw).map((it) => ({
         key: it.key,
         url: it.url,
         method: it.method,
@@ -2249,23 +1807,20 @@ export function registerBrowserCommands(program: Command): Command {
         ...(it.request ? { request: it.request } : {}),
       }));
 
-      // A repeated call commonly sees an empty live batch because the first
-      // call drained it. Reuse the still-fresh raw cache instead of replacing
-      // it with an empty file, so `network` followed by `network --all` works.
       let reusedCache = false;
+      let cachedSavedAt: string | undefined;
       if (rawItems.length === 0) {
         const cached = loadNetworkCache(cacheScope, { ttlMs });
         if (cached.status === 'ok' && cached.file) {
           cacheEntries = filterByTimeWindow(cached.file.entries, { sinceMs, untilMs });
           if (opts.failed) cacheEntries = cacheEntries.filter((item) => item.status === 0 || item.status >= 400);
           reusedCache = true;
+          cachedSavedAt = cached.file.savedAt;
         }
       }
 
       const displayEntries = opts.all ? cacheEntries : filterNetworkItems(cacheEntries);
       const filteredOut = (reusedCache ? cacheEntries.length : rawItems.length) - displayEntries.length;
-      // Soft failure: the caller already has the data, so surface a warning
-      // via the output envelope rather than erroring out the whole command.
       let cacheWarning: string | null = null;
       if (!reusedCache && rawItems.length > 0) {
         try {
@@ -2280,7 +1835,7 @@ export function registerBrowserCommands(program: Command): Command {
         emitResult({
           ...await discoverEndpoints(page, displayEntries, true),
           networkSource: reusedCache ? 'cache' : rawItems.length ? 'live' : 'empty',
-          ...(reusedCache ? { networkSavedAt: loadNetworkCache(cacheScope, { ttlMs }).file?.savedAt } : {}),
+          ...(cachedSavedAt ? { networkSavedAt: cachedSavedAt } : {}),
           ...(cacheWarning ? { cacheWarning } : {}),
         });
         return;

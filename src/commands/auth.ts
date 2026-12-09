@@ -89,29 +89,20 @@ function parsePositiveInt(raw: string | number | undefined, label: string, fallb
 }
 
 function parseSiteFilter(raw: string | undefined): Set<string> | null {
-  if (!raw || !raw.trim()) return null;
-  const sites = raw.split(',').map(site => site.trim()).filter(Boolean);
+  const sites = (raw ?? '').split(',').map(s => s.trim()).filter(Boolean);
   return sites.length > 0 ? new Set(sites) : null;
-}
-
-function defaultAuthRefreshStatePath(): string {
-  return join(getOpenCliConfigDir(), 'auth-refresh.json');
-}
-
-function emptyAuthRefreshState(): AuthRefreshState {
-  return { version: AUTH_REFRESH_STATE_VERSION, sites: {} };
 }
 
 async function loadAuthRefreshState(statePath: string): Promise<AuthRefreshState> {
   try {
     const parsed = JSON.parse(await readFile(statePath, 'utf8')) as Partial<AuthRefreshState>;
-    if (parsed && parsed.version === AUTH_REFRESH_STATE_VERSION && parsed.sites && typeof parsed.sites === 'object') {
+    if (parsed?.version === AUTH_REFRESH_STATE_VERSION && parsed.sites && typeof parsed.sites === 'object') {
       return { version: AUTH_REFRESH_STATE_VERSION, sites: parsed.sites as Record<string, AuthRefreshSiteState> };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  return emptyAuthRefreshState();
+  return { version: AUTH_REFRESH_STATE_VERSION, sites: {} };
 }
 
 async function saveAuthRefreshState(statePath: string, state: AuthRefreshState): Promise<void> {
@@ -119,29 +110,23 @@ async function saveAuthRefreshState(statePath: string, state: AuthRefreshState):
   await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
 }
 
-function lastTouchedMs(entry: AuthRefreshSiteState | undefined): number | null {
-  if (!entry?.last_touched_at) return null;
-  const parsed = Date.parse(entry.last_touched_at);
-  return Number.isFinite(parsed) ? parsed : null;
+function refreshTiming(entry: AuthRefreshSiteState | undefined, now: Date): { throttled: boolean; nextRefreshAt: string } {
+  const parsed = entry?.last_touched_at ? Date.parse(entry.last_touched_at) : NaN;
+  if (!Number.isFinite(parsed)) return { throttled: false, nextRefreshAt: '' };
+  return {
+    throttled: now.getTime() - parsed < AUTH_REFRESH_INTERVAL_MS,
+    nextRefreshAt: new Date(parsed + AUTH_REFRESH_INTERVAL_MS).toISOString(),
+  };
 }
 
-function isRefreshThrottled(entry: AuthRefreshSiteState | undefined, now: Date): boolean {
-  const touched = lastTouchedMs(entry);
-  return touched !== null && now.getTime() - touched < AUTH_REFRESH_INTERVAL_MS;
-}
-
-function nextRefreshAt(entry: AuthRefreshSiteState | undefined): string {
-  const touched = lastTouchedMs(entry);
-  return touched === null ? '' : new Date(touched + AUTH_REFRESH_INTERVAL_MS).toISOString();
-}
-
-function authWhoamiCommands(): CliCommand[] {
+function authWhoamiCommands(selectedSites: Set<string> | null): CliCommand[] {
   const seen = new Set<CliCommand>();
   return [...getRegistry().values()]
     .filter((cmd) => {
       if (seen.has(cmd)) return false;
       seen.add(cmd);
-      return cmd.name === 'whoami' && cmd.browser === true && cmd.access === 'read';
+      return cmd.name === 'whoami' && cmd.browser === true && cmd.access === 'read'
+        && (!selectedSites || selectedSites.has(cmd.site));
     })
     .sort((a, b) => a.site.localeCompare(b.site));
 }
@@ -161,6 +146,22 @@ function withTimeoutArg(cmd: CliCommand, timeoutSeconds: number): CliCommand {
       ? cmd.args
       : [...cmd.args, { name: 'timeout', type: 'int', default: timeoutSeconds, help: 'Per-site auth command timeout in seconds' }],
   };
+}
+
+async function executeProbe(
+  cmd: CliCommand,
+  timeoutSeconds: number,
+  siteSession: 'ephemeral' | 'persistent',
+  keepTab: 'false' | 'true',
+  profile?: string,
+): Promise<unknown> {
+  const executeCommand = await getExecuteCommand();
+  return executeCommand(cmd, { timeout: timeoutSeconds } as CommandArgs, false, {
+    siteSession,
+    keepTab,
+    windowMode: 'background',
+    ...(profile ? { profile } : {}),
+  });
 }
 
 function quickCheckCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliCommand | null {
@@ -183,24 +184,21 @@ function normalizeQuickResult(result: unknown): boolean | null {
   return null;
 }
 
-function safeIdentityValue(value: unknown): string {
-  if (value === undefined || value === null) return '';
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
-  return '';
-}
-
 function identitySummary(result: unknown): string {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return '';
   const row = result as Record<string, unknown>;
   const blocked = /(?:email|phone|real.?name|first.?name|last.?name|cookie|token|session|secret|password|csrf|jwt|bearer|wt2)/i;
+  const asPrimitiveStr = (v: unknown) =>
+    typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
   for (const key of ['username', 'handle', 'user_id', 'id', 'name', 'nickname', 'user_type', 'url']) {
-    if (blocked.test(key)) continue;
-    const value = safeIdentityValue(row[key]);
-    if (value) return value;
+    if (!blocked.test(key)) {
+      const value = asPrimitiveStr(row[key]);
+      if (value) return value;
+    }
   }
   for (const [key, raw] of Object.entries(row)) {
     if (key === 'site' || key === 'logged_in' || blocked.test(key)) continue;
-    const value = safeIdentityValue(raw);
+    const value = asPrimitiveStr(raw);
     if (value) return value;
   }
   return '';
@@ -222,19 +220,26 @@ function loginRecovery(site: string, profile?: string): { recovery?: string } {
   return { recovery: `opencli ${profileArg}${site} login` };
 }
 
-function rowForError(site: string, checked: AuthStatusMode, error: unknown, profile?: string): AuthStatusRow {
-  if (error instanceof AuthRequiredError) {
-    return { site, status: 'not_logged_in', logged_in: false, identity: '', checked, error: '', ...loginRecovery(site, profile) };
-  }
+function formatCliError(error: unknown): string {
   const code = error instanceof CliError ? error.code : '';
   const message = getErrorMessage(error);
+  return code ? `${code}: ${message}` : message;
+}
+
+function statusRow(
+  site: string,
+  status: AuthStatus,
+  checked: AuthStatusMode | 'skipped',
+  extra: { logged_in?: boolean | ''; identity?: string; error?: string; profile?: string } = {},
+): AuthStatusRow {
   return {
     site,
-    status: 'error',
-    logged_in: '',
-    identity: '',
+    status,
+    logged_in: extra.logged_in ?? '',
+    identity: extra.identity ?? '',
     checked,
-    error: code ? `${code}: ${message}` : message,
+    error: extra.error ?? '',
+    ...(status === 'not_logged_in' ? loginRecovery(site, extra.profile) : {}),
   };
 }
 
@@ -244,9 +249,7 @@ function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliComm
   if (typeof refreshFunc !== 'function') {
     const quickCheck = cmd.authStatus?.quickCheck;
     if (typeof quickCheck !== 'function' || !cmd.domain) return null;
-    const refreshUrl = cmd.domain.startsWith('http://') || cmd.domain.startsWith('https://')
-      ? cmd.domain
-      : `https://${cmd.domain}`;
+    const refreshUrl = /^https?:\/\//.test(cmd.domain) ? cmd.domain : `https://${cmd.domain}`;
     refreshFunc = async (page, kwargs, debug) => {
       await page.goto(refreshUrl);
       await page.wait(1);
@@ -267,120 +270,40 @@ function refreshCommand(cmd: CliCommand, timeoutSeconds: number): BrowserCliComm
   }, timeoutSeconds) as BrowserCliCommand;
 }
 
-function normalizeRefreshStatus(result: unknown): 'refreshed' | 'touched' {
-  if (result && typeof result === 'object' && !Array.isArray(result)) {
-    const row = result as Record<string, unknown>;
-    if (row.status === 'refreshed' || row.refreshed === true) return 'refreshed';
-  }
-  return 'touched';
-}
-
-function refreshRowForError(
-  site: string,
-  entry: AuthRefreshSiteState | undefined,
-  error: unknown,
-  profile?: string,
-): AuthRefreshRow {
-  if (error instanceof AuthRequiredError) {
-    return {
-      site,
-      status: 'not_logged_in',
-      last_touched_at: entry?.last_touched_at ?? '',
-      next_refresh_at: nextRefreshAt(entry),
-      error: '',
-      ...loginRecovery(site, profile),
-    };
-  }
-  const code = error instanceof CliError ? error.code : '';
-  const message = getErrorMessage(error);
-  return {
-    site,
-    status: 'error',
-    last_touched_at: entry?.last_touched_at ?? '',
-    next_refresh_at: nextRefreshAt(entry),
-    error: code ? `${code}: ${message}` : message,
-  };
-}
-
 async function runQuick(cmd: CliCommand, opts: { timeoutSeconds: number; profile?: string }): Promise<AuthStatusRow> {
   try {
     const loaded = await loadLazyCommand(cmd);
     const quickCmd = quickCheckCommand(loaded, opts.timeoutSeconds);
     if (!quickCmd) {
-      return {
-        site: cmd.site,
-        status: 'unknown',
-        logged_in: '',
-        identity: '',
-        checked: 'skipped',
-        error: 'quickCheck not implemented; use --full to run whoami',
-      };
+      return statusRow(cmd.site, 'unknown', 'skipped', { error: 'quickCheck not implemented; use --full to run whoami' });
     }
-
-    const executeCommand = await getExecuteCommand();
-    const result = await executeCommand(quickCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'ephemeral',
-      keepTab: 'false',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
-    const loggedIn = normalizeQuickResult(result);
-    if (loggedIn === true) {
-      return { site: cmd.site, status: 'logged_in', logged_in: true, identity: '', checked: 'quick', error: '' };
-    }
-    if (loggedIn === false) {
-      return {
-        site: cmd.site,
-        status: 'not_logged_in',
-        logged_in: false,
-        identity: '',
-        checked: 'quick',
-        error: '',
-        ...loginRecovery(cmd.site, opts.profile),
-      };
-    }
-    return {
-      site: cmd.site,
-      status: 'unknown',
-      logged_in: '',
-      identity: '',
-      checked: 'quick',
-      error: 'quickCheck returned no boolean logged_in signal',
-    };
+    const loggedIn = normalizeQuickResult(await executeProbe(quickCmd, opts.timeoutSeconds, 'ephemeral', 'false', opts.profile));
+    if (loggedIn === true) return statusRow(cmd.site, 'logged_in', 'quick', { logged_in: true });
+    if (loggedIn === false) return statusRow(cmd.site, 'not_logged_in', 'quick', { logged_in: false, profile: opts.profile });
+    return statusRow(cmd.site, 'unknown', 'quick', { error: 'quickCheck returned no boolean logged_in signal' });
   } catch (error) {
-    return rowForError(cmd.site, 'quick', error, opts.profile);
+    return error instanceof AuthRequiredError
+      ? statusRow(cmd.site, 'not_logged_in', 'quick', { logged_in: false, profile: opts.profile })
+      : statusRow(cmd.site, 'error', 'quick', { error: formatCliError(error) });
   }
 }
 
 async function runFull(cmd: CliCommand, opts: { timeoutSeconds: number; profile?: string }): Promise<AuthStatusRow> {
   try {
     const loaded = await loadLazyCommand(cmd);
-    const fullCmd = withTimeoutArg(loaded, opts.timeoutSeconds);
-    const executeCommand = await getExecuteCommand();
-    const result = await executeCommand(fullCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'ephemeral',
-      keepTab: 'false',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
-    const signal = normalizeQuickResult(result);
-    if (signal === false) throw new AuthRequiredError(cmd.domain ?? cmd.site);
+    const result = await executeProbe(withTimeoutArg(loaded, opts.timeoutSeconds), opts.timeoutSeconds, 'ephemeral', 'false', opts.profile);
+    if (normalizeQuickResult(result) === false) throw new AuthRequiredError(cmd.domain ?? cmd.site);
     const rows = Array.isArray(result) ? result : [result];
     if (!rows.length || rows.some(row => !row || typeof row !== 'object' || Array.isArray(row) ||
         Object.keys(row).length === 0 || ('logged_in' in row && typeof row.logged_in !== 'boolean'))) {
       throw new CommandExecutionError(`${cmd.site} whoami returned an invalid account result`);
     }
     if (rows.some(row => row.logged_in === false)) throw new AuthRequiredError(cmd.domain ?? cmd.site);
-    return {
-      site: cmd.site,
-      status: 'logged_in',
-      logged_in: true,
-      identity: identitySummary(result),
-      checked: 'full',
-      error: '',
-    };
+    return statusRow(cmd.site, 'logged_in', 'full', { logged_in: true, identity: identitySummary(result) });
   } catch (error) {
-    return rowForError(cmd.site, 'full', error, opts.profile);
+    return error instanceof AuthRequiredError
+      ? statusRow(cmd.site, 'not_logged_in', 'full', { logged_in: false, profile: opts.profile })
+      : statusRow(cmd.site, 'error', 'full', { error: formatCliError(error) });
   }
 }
 
@@ -394,15 +317,16 @@ async function runRefresh(cmd: CliCommand, opts: {
   // Keep legacy unprofiled state separate from every explicit browser profile.
   const stateKey = opts.profile ? JSON.stringify([opts.profile, cmd.site]) : cmd.site;
   const existing = opts.state.sites[stateKey];
-  if (!opts.force && isRefreshThrottled(existing, opts.now)) {
-    return {
-      site: cmd.site,
-      status: 'skipped',
-      last_touched_at: existing?.last_touched_at ?? '',
-      next_refresh_at: nextRefreshAt(existing),
-      error: '',
-    };
-  }
+  const timing = refreshTiming(existing, opts.now);
+  const baseRow = (status: AuthRefreshStatus, error: string, touched = existing?.last_touched_at ?? '', next = timing.nextRefreshAt): AuthRefreshRow => ({
+    site: cmd.site,
+    status,
+    last_touched_at: touched,
+    next_refresh_at: next,
+    error,
+  });
+
+  if (!opts.force && timing.throttled) return baseRow('skipped', '');
 
   const attemptAt = opts.now.toISOString();
   try {
@@ -410,40 +334,20 @@ async function runRefresh(cmd: CliCommand, opts: {
     const refreshCmd = refreshCommand(loaded, opts.timeoutSeconds);
     if (!refreshCmd) {
       opts.state.sites[stateKey] = { ...existing, last_attempt_at: attemptAt, last_status: 'unsupported' };
-      return {
-        site: cmd.site,
-        status: 'unsupported',
-        last_touched_at: existing?.last_touched_at ?? '',
-        next_refresh_at: nextRefreshAt(existing),
-        error: 'refresh probe is not available for this site',
-      };
+      return baseRow('unsupported', 'refresh probe is not available for this site');
     }
 
-    const executeCommand = await getExecuteCommand();
-    const result = await executeCommand(refreshCmd, { timeout: opts.timeoutSeconds } as CommandArgs, false, {
-      siteSession: 'persistent',
-      keepTab: 'true',
-      windowMode: 'background',
-      ...(opts.profile ? { profile: opts.profile } : {}),
-    });
-    const status = normalizeRefreshStatus(result);
-    opts.state.sites[stateKey] = {
-      ...existing,
-      last_attempt_at: attemptAt,
-      last_touched_at: attemptAt,
-      last_status: status,
-    };
-    return {
-      site: cmd.site,
-      status,
-      last_touched_at: attemptAt,
-      next_refresh_at: new Date(opts.now.getTime() + AUTH_REFRESH_INTERVAL_MS).toISOString(),
-      error: '',
-    };
+    const result = await executeProbe(refreshCmd, opts.timeoutSeconds, 'persistent', 'true', opts.profile);
+    const row = result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : null;
+    const status: AuthRefreshStatus = row?.status === 'refreshed' || row?.refreshed === true ? 'refreshed' : 'touched';
+    opts.state.sites[stateKey] = { ...existing, last_attempt_at: attemptAt, last_touched_at: attemptAt, last_status: status };
+    return baseRow(status, '', attemptAt, new Date(opts.now.getTime() + AUTH_REFRESH_INTERVAL_MS).toISOString());
   } catch (error) {
     const status: AuthRefreshStatus = error instanceof AuthRequiredError ? 'not_logged_in' : 'error';
     opts.state.sites[stateKey] = { ...existing, last_attempt_at: attemptAt, last_status: status };
-    return refreshRowForError(cmd.site, existing, error, opts.profile);
+    return error instanceof AuthRequiredError
+      ? { ...baseRow('not_logged_in', ''), ...loginRecovery(cmd.site, opts.profile) }
+      : baseRow('error', formatCliError(error));
   }
 }
 
@@ -465,7 +369,6 @@ async function mapConcurrent<T, R>(
 }
 
 export async function collectAuthStatus(options: AuthStatusOptions): Promise<AuthStatusRow[]> {
-  const selectedSites = parseSiteFilter(options.sites);
   const mode: AuthStatusMode = options.full ? 'full' : 'quick';
   const concurrency = parsePositiveInt(options.concurrency, '--concurrency', mode === 'full' ? 3 : 8);
   const timeoutSeconds = parsePositiveInt(options.timeout, '--timeout', mode === 'full' ? 20 : 8);
@@ -474,7 +377,7 @@ export async function collectAuthStatus(options: AuthStatusOptions): Promise<Aut
     throw new InvalidArgumentError('--only must be one of: all, logged-in, not-logged-in, unknown, error');
   }
 
-  const commands = authWhoamiCommands().filter(cmd => !selectedSites || selectedSites.has(cmd.site));
+  const commands = authWhoamiCommands(parseSiteFilter(options.sites));
   const rows = await mapConcurrent(commands, concurrency, cmd => (
     mode === 'full'
       ? runFull(cmd, { timeoutSeconds, profile: options.profile })
@@ -482,20 +385,17 @@ export async function collectAuthStatus(options: AuthStatusOptions): Promise<Aut
   ));
 
   const normalizedOnly = only.replace(/-/g, '_');
-  return normalizedOnly === 'all'
-    ? rows
-    : rows.filter(row => row.status === normalizedOnly);
+  return normalizedOnly === 'all' ? rows : rows.filter(row => row.status === normalizedOnly);
 }
 
 export async function collectAuthRefresh(options: AuthRefreshOptions): Promise<AuthRefreshRow[]> {
-  const selectedSites = parseSiteFilter(options.sites);
   const concurrency = parsePositiveInt(options.concurrency, '--concurrency', 3);
   const timeoutSeconds = parsePositiveInt(options.timeout, '--timeout', 20);
-  const statePath = options.statePath ?? defaultAuthRefreshStatePath();
+  const statePath = options.statePath ?? join(getOpenCliConfigDir(), 'auth-refresh.json');
   const now = options.now ?? new Date();
   const state = await loadAuthRefreshState(statePath);
 
-  const commands = authWhoamiCommands().filter(cmd => !selectedSites || selectedSites.has(cmd.site));
+  const commands = authWhoamiCommands(parseSiteFilter(options.sites));
   const rows = await mapConcurrent(commands, concurrency, cmd => runRefresh(cmd, {
     timeoutSeconds,
     profile: options.profile,
@@ -507,65 +407,67 @@ export async function collectAuthRefresh(options: AuthRefreshOptions): Promise<A
   return rows;
 }
 
+function addCommonAuthOptions(command: Command, siteHelp: string): Command {
+  return command
+    .option('--site <sites>', siteHelp)
+    .option('--concurrency <n>', 'Maximum sites to check at once')
+    .option('--timeout <seconds>', 'Per-site timeout in seconds');
+}
+
+function commandProfile(command: Command): string | undefined {
+  const globals = typeof command.optsWithGlobals === 'function' ? command.optsWithGlobals() as Record<string, unknown> : {};
+  return typeof globals.profile === 'string' && globals.profile.trim() ? globals.profile.trim() : undefined;
+}
+
+function renderAuthRows(command: Command, opts: Record<string, unknown>, rows: unknown, columns: string[], title: string, source: string): void {
+  renderOutput(rows, {
+    fmt: typeof opts.format === 'string' ? opts.format : 'json',
+    fmtExplicit: command.getOptionValueSource('format') === 'cli',
+    columns,
+    title,
+    source,
+  });
+}
+
 export function registerAuthCommands(program: Command): Command {
   const auth = program
     .command('auth')
     .description('Inspect website login status');
 
-  const status = auth
-    .command('status')
-    .description('Show login status for sites with auth adapters')
-    .option('--site <sites>', 'Comma-separated site names to check, e.g. github,chatgpt')
+  const status = addCommonAuthOptions(
+    auth.command('status').description('Show login status for sites with auth adapters'),
+    'Comma-separated site names to check, e.g. github,chatgpt',
+  )
     .option('--full', 'Run full per-site whoami probes instead of quick no-navigation checks', false)
-    .option('--concurrency <n>', 'Maximum sites to check at once')
-    .option('--timeout <seconds>', 'Per-site timeout in seconds')
     .addOption(new Option('--only <status>', 'Filter rows by status').choices(['all', 'logged-in', 'not-logged-in', 'unknown', 'error']).default('all'))
     .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
     .action(async (opts) => {
-      const globals = typeof status.optsWithGlobals === 'function' ? status.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthStatus({
         sites: opts.site,
         full: opts.full === true,
         concurrency: opts.concurrency,
         timeout: opts.timeout,
         only: opts.only,
-        profile: typeof globals.profile === 'string' && globals.profile.trim() ? globals.profile.trim() : undefined,
+        profile: commandProfile(status),
       });
-      const fmt = typeof opts.format === 'string' ? opts.format : 'json';
-      renderOutput(rows, {
-        fmt,
-        fmtExplicit: status.getOptionValueSource('format') === 'cli',
-        columns: ['site', 'status', 'identity', 'checked', 'error'],
-        title: 'opencli/auth status',
-        source: opts.full ? 'full whoami probe' : 'quick auth check',
-      });
+      renderAuthRows(status, opts, rows, ['site', 'status', 'identity', 'checked', 'error'], 'opencli/auth status', opts.full ? 'full whoami probe' : 'quick auth check');
     });
 
-  const refresh = auth
-    .command('refresh')
-    .description('Touch logged-in site sessions to keep browser auth fresh')
-    .option('--site <sites>', 'Comma-separated site names to refresh, e.g. github,claude')
+  const refresh = addCommonAuthOptions(
+    auth.command('refresh').description('Touch logged-in site sessions to keep browser auth fresh'),
+    'Comma-separated site names to refresh, e.g. github,claude',
+  )
     .option('--all', 'Ignore the 24h refresh throttle and force every selected site', false)
-    .option('--concurrency <n>', 'Maximum sites to refresh at once')
-    .option('--timeout <seconds>', 'Per-site timeout in seconds')
     .option('-f, --format <fmt>', 'Output format: table, plain, json, yaml, md, csv', normalizeOutputFormat, 'json')
     .action(async (opts) => {
-      const globals = typeof refresh.optsWithGlobals === 'function' ? refresh.optsWithGlobals() as Record<string, unknown> : {};
       const rows = await collectAuthRefresh({
         sites: opts.site,
         all: opts.all === true,
         concurrency: opts.concurrency,
         timeout: opts.timeout,
-        profile: typeof globals.profile === 'string' && globals.profile.trim() ? globals.profile.trim() : undefined,
+        profile: commandProfile(refresh),
       });
-      const fmt = typeof opts.format === 'string' ? opts.format : 'json';
-      renderOutput(rows, {
-        fmt,
-        fmtExplicit: refresh.getOptionValueSource('format') === 'cli',
-        columns: ['site', 'status', 'last_touched_at', 'next_refresh_at', 'error'],
-        title: 'opencli/auth refresh',
-        source: opts.all ? 'forced persistent touch' : 'persistent touch with 24h throttle',
-      });
+      renderAuthRows(refresh, opts, rows, ['site', 'status', 'last_touched_at', 'next_refresh_at', 'error'], 'opencli/auth refresh', opts.all ? 'forced persistent touch' : 'persistent touch with 24h throttle');
     });
 
   return auth;

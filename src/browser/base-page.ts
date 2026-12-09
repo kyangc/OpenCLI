@@ -384,12 +384,9 @@ export abstract class BasePage implements IPage {
     if (visibility !== 'visible') throw new NativeInputVisibilityError();
   }
 
-  /** Uses native CDP click support when the concrete page exposes it. */
-  protected async tryNativeClick(x: number, y: number): Promise<boolean> {
-    const nativeClick = (this as IPage).nativeClick;
-    if (typeof nativeClick !== 'function') return false;
+  protected async tryVisibleNative(run: () => Promise<void>): Promise<boolean> {
     try {
-      await nativeClick.call(this, x, y);
+      await run();
       return true;
     } catch (error) {
       if (error instanceof NativeInputVisibilityError) throw error;
@@ -397,50 +394,51 @@ export abstract class BasePage implements IPage {
     }
   }
 
-  protected async tryNativeMouseMove(x: number, y: number): Promise<boolean> {
+  /** Uses native CDP click support when the concrete page exposes it. */
+  protected async tryNativeClick(x: number, y: number): Promise<boolean> {
+    const nativeClick = (this as IPage).nativeClick;
+    if (typeof nativeClick !== 'function') return false;
+    return this.tryVisibleNative(() => nativeClick.call(this, x, y));
+  }
+
+  private async dispatchCdpMouseEvents(events: Array<Record<string, unknown>>): Promise<boolean> {
     const cdp = (this as IPage).cdp;
     if (typeof cdp !== 'function') return false;
     await this.assertNativeInputVisible();
     try {
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      for (const event of events) {
+        await cdp.call(this, 'Input.dispatchMouseEvent', event);
+      }
       return true;
     } catch {
       return false;
     }
+  }
+
+  protected async tryNativeMouseMove(x: number, y: number): Promise<boolean> {
+    return this.dispatchCdpMouseEvents([{ type: 'mouseMoved', x, y }]);
   }
 
   protected async tryNativeDoubleClick(x: number, y: number): Promise<boolean> {
-    const cdp = (this as IPage).cdp;
-    if (typeof cdp !== 'function') return false;
-    await this.assertNativeInputVisible();
-    try {
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 2 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 2 });
-      return true;
-    } catch {
-      return false;
-    }
+    return this.dispatchCdpMouseEvents([
+      { type: 'mouseMoved', x, y },
+      { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
+      { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
+      { type: 'mousePressed', x, y, button: 'left', clickCount: 2 },
+      { type: 'mouseReleased', x, y, button: 'left', clickCount: 2 },
+    ]);
   }
 
   protected async tryNativeDrag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<boolean> {
-    const cdp = (this as IPage).cdp;
-    if (typeof cdp !== 'function') return false;
-    await this.assertNativeInputVisible();
     const midX = Math.round((from.x + to.x) / 2);
     const midY = Math.round((from.y + to.y) / 2);
-    try {
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', clickCount: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: midX, y: midY, button: 'left', buttons: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: to.x, y: to.y, button: 'left', buttons: 1 });
-      await cdp.call(this, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', clickCount: 1 });
-      return true;
-    } catch {
-      return false;
-    }
+    return this.dispatchCdpMouseEvents([
+      { type: 'mouseMoved', x: from.x, y: from.y },
+      { type: 'mousePressed', x: from.x, y: from.y, button: 'left', clickCount: 1 },
+      { type: 'mouseMoved', x: midX, y: midY, button: 'left', buttons: 1 },
+      { type: 'mouseMoved', x: to.x, y: to.y, button: 'left', buttons: 1 },
+      { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', clickCount: 1 },
+    ]);
   }
 
   protected async tryClickAxRef(ref: string): Promise<ResolveSuccess | null> {
@@ -452,13 +450,8 @@ export abstract class BasePage implements IPage {
 
     const resolved = await this.resolveAxRefPoint(entry);
     if (!resolved) return null;
-    try {
-      await nativeClick.call(this, resolved.x, resolved.y);
-      return { matches_n: 1, match_level: resolved.matchLevel, click_method: 'ax' };
-    } catch (error) {
-      if (error instanceof NativeInputVisibilityError) throw error;
-      return null;
-    }
+    const clicked = await this.tryVisibleNative(() => nativeClick.call(this, resolved.x, resolved.y));
+    return clicked ? { matches_n: 1, match_level: resolved.matchLevel, click_method: 'ax' } : null;
   }
 
   private async resolveAxRefPoint(entry: BrowserRef): Promise<{ x: number; y: number; matchLevel: TargetMatchLevel } | null> {
@@ -470,8 +463,8 @@ export abstract class BasePage implements IPage {
       if (point) return { ...point, matchLevel: 'exact' };
     }
 
-    await cdp.call(this, 'Accessibility.enable', axEnableParams(entry.frame));
-    const axTree = await cdp.call(this, 'Accessibility.getFullAXTree', axTreeParams(entry.frame)).catch(() => null);
+    await cdp.call(this, 'Accessibility.enable', axFrameParams(entry.frame, true));
+    const axTree = await cdp.call(this, 'Accessibility.getFullAXTree', axFrameParams(entry.frame)).catch(() => null);
     const recovered = findAxRefReplacement(axTree, entry);
     if (!recovered?.backendNodeId) return null;
     this._axRefs.set(entry.ref, recovered);
@@ -484,9 +477,7 @@ export abstract class BasePage implements IPage {
     if (typeof cdp !== 'function') return null;
     const result = await cdp.call(this, 'DOM.getBoxModel', {
       backendNodeId,
-      ...(frame?.sessionId
-        ? { frameId: frame.frameId, sessionId: frame.sessionId, ...(frame.targetUrl ? { targetUrl: frame.targetUrl } : {}) }
-        : {}),
+      ...axFrameParams(frame, true),
     }) as
       | { model?: { content?: unknown[]; border?: unknown[] } }
       | null;
@@ -530,13 +521,7 @@ export abstract class BasePage implements IPage {
   protected async tryNativeKeyPress(key: string, modifiers: string[]): Promise<boolean> {
     const nativeKeyPress = (this as IPage).nativeKeyPress;
     if (typeof nativeKeyPress !== 'function') return false;
-    try {
-      await nativeKeyPress.call(this, key, modifiers);
-      return true;
-    } catch (error) {
-      if (error instanceof NativeInputVisibilityError) throw error;
-      return false;
-    }
+    return this.tryVisibleNative(() => nativeKeyPress.call(this, key, modifiers));
   }
 
   protected async isResolvedFocused(): Promise<boolean> {
@@ -550,6 +535,30 @@ export abstract class BasePage implements IPage {
     } catch {
       return false;
     }
+  }
+
+  private async queryCdpNodeId(
+    cdp: NonNullable<IPage['cdp']>,
+    selector: string,
+  ): Promise<number | null> {
+    await cdp.call(this, 'DOM.enable', {}).catch(() => undefined);
+    const doc = await cdp.call(this, 'DOM.getDocument', {}) as { root?: { nodeId?: unknown } } | null;
+    const rootNodeId = doc?.root?.nodeId;
+    if (typeof rootNodeId !== 'number') return null;
+
+    const query = await cdp.call(this, 'DOM.querySelector', { nodeId: rootNodeId, selector }) as { nodeId?: unknown } | null;
+    const nodeId = query?.nodeId;
+    return typeof nodeId === 'number' && nodeId > 0 ? nodeId : null;
+  }
+
+  private async removeMarkerAttribute(markerAttr: string, selector: string): Promise<void> {
+    await this.evaluateWithArgs(`
+      (() => {
+        for (const el of document.querySelectorAll(selector)) {
+          el.removeAttribute(markerAttr);
+        }
+      })()
+    `, { selector, markerAttr }).catch(() => undefined);
   }
 
   /**
@@ -585,17 +594,8 @@ export abstract class BasePage implements IPage {
       marked = marker?.ok === true;
       if (!marked) return outcomes;
 
-      await cdp.call(this, 'DOM.enable', {}).catch(() => undefined);
-      const doc = await cdp.call(this, 'DOM.getDocument', {}) as { root?: { nodeId?: unknown } } | null;
-      const rootNodeId = doc?.root?.nodeId;
-      if (typeof rootNodeId !== 'number') return outcomes;
-
-      const query = await cdp.call(this, 'DOM.querySelector', {
-        nodeId: rootNodeId,
-        selector,
-      }) as { nodeId?: unknown } | null;
-      const nodeId = query?.nodeId;
-      if (typeof nodeId !== 'number' || nodeId <= 0) return outcomes;
+      const nodeId = await this.queryCdpNodeId(cdp, selector);
+      if (nodeId == null) return outcomes;
 
       for (const method of methods) {
         try {
@@ -609,15 +609,7 @@ export abstract class BasePage implements IPage {
     } catch {
       return outcomes;
     } finally {
-      if (marked) {
-        await this.evaluateWithArgs(`
-          (() => {
-            for (const el of document.querySelectorAll(selector)) {
-              el.removeAttribute(markerAttr);
-            }
-          })()
-        `, { selector, markerAttr }).catch(() => undefined);
-      }
+      if (marked) await this.removeMarkerAttribute(markerAttr, selector);
     }
   }
 
@@ -626,23 +618,29 @@ export abstract class BasePage implements IPage {
     return outcomes[method];
   }
 
+  private async prepareResolvedTextInput(throwOnCdpError: boolean): Promise<{ ok?: boolean; mode?: string; reason?: string; tag?: string } | null> {
+    let nativeScrolled = false;
+    let nativeFocused = false;
+    try {
+      const cdpPrep = await this.tryCdpMethodsOnResolvedElement(['DOM.scrollIntoViewIfNeeded', 'DOM.focus']);
+      nativeScrolled = cdpPrep['DOM.scrollIntoViewIfNeeded'];
+      nativeFocused = cdpPrep['DOM.focus'];
+    } catch (error) {
+      if (!throwOnCdpError) throw error;
+    }
+    return await this.evaluate(prepareNativeTypeResolvedJs({
+      skipScroll: nativeScrolled,
+      skipFocus: nativeFocused,
+    })) as { ok?: boolean; mode?: string; reason?: string; tag?: string } | null;
+  }
+
   async typeText(ref: string, text: string, opts: ResolveOptions = {}): Promise<ResolveSuccess> {
     const resolved = await runResolve(this, ref, opts);
     let typed = false;
-    let nativeScrolled = false;
-    let nativeFocused = false;
 
     if (typeof (this as IPage).nativeType === 'function' || typeof (this as IPage).insertText === 'function') {
       try {
-        const cdpPrep = await this.tryCdpMethodsOnResolvedElement(['DOM.scrollIntoViewIfNeeded', 'DOM.focus']);
-        nativeScrolled = cdpPrep['DOM.scrollIntoViewIfNeeded'];
-        nativeFocused = cdpPrep['DOM.focus'];
-        const preparation = await this.evaluate(prepareNativeTypeResolvedJs({
-          skipScroll: nativeScrolled,
-          skipFocus: nativeFocused,
-        })) as
-          | { ok?: boolean; mode?: string; reason?: string }
-          | null;
+        const preparation = await this.prepareResolvedTextInput(false);
         typed = preparation?.ok === true && await this.tryNativeType(text);
       } catch {
         // Native input is a reliability upgrade, not the only path. Preserve
@@ -656,13 +654,18 @@ export abstract class BasePage implements IPage {
     return resolved;
   }
 
-  async hover(ref: string, opts: ResolveOptions = {}): Promise<ResolveSuccess> {
+  private async dispatchPointerAction(
+    ref: string,
+    opts: ResolveOptions,
+    tryNative: (x: number, y: number) => Promise<boolean>,
+    fallbackEventsBody: string,
+  ): Promise<ResolveSuccess> {
     const resolved = await runResolve(this, ref, opts);
     const nativeScrolled = await this.tryCdpOnResolvedElement('DOM.scrollIntoViewIfNeeded');
     const rect = await this.evaluate(boundingRectResolvedJs({ skipScroll: nativeScrolled })) as
       | { x: number; y: number; w: number; h: number; visible: boolean; visibilityState?: string }
       | null;
-    if (rect?.visible === true && await this.withRectVisibility(rect.visibilityState, () => this.tryNativeMouseMove(rect.x, rect.y))) return resolved;
+    if (rect?.visible === true && await this.withRectVisibility(rect.visibilityState, () => tryNative(rect.x, rect.y))) return resolved;
 
     await this.evaluate(`
       (() => {
@@ -670,20 +673,27 @@ export abstract class BasePage implements IPage {
         if (!el) throw new Error('No resolved element');
         if (${nativeScrolled ? 'false' : 'true'}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
         const rect = el.getBoundingClientRect();
-        const init = {
-          bubbles: true,
-          cancelable: true,
-          view: window,
-          clientX: Math.round(rect.left + rect.width / 2),
-          clientY: Math.round(rect.top + rect.height / 2),
-        };
+        const cx = Math.round(rect.left + rect.width / 2);
+        const cy = Math.round(rect.top + rect.height / 2);
+        ${fallbackEventsBody}
+      })()
+    `);
+    return resolved;
+  }
+
+  async hover(ref: string, opts: ResolveOptions = {}): Promise<ResolveSuccess> {
+    return this.dispatchPointerAction(
+      ref,
+      opts,
+      (x, y) => this.tryNativeMouseMove(x, y),
+      `
+        const init = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
         try { el.dispatchEvent(new PointerEvent('pointerover', init)); } catch (_) {}
         try { el.dispatchEvent(new PointerEvent('pointermove', init)); } catch (_) {}
         el.dispatchEvent(new MouseEvent('mouseover', init));
         el.dispatchEvent(new MouseEvent('mousemove', init));
-      })()
-    `);
-    return resolved;
+      `,
+    );
   }
 
   async focus(ref: string, opts: ResolveOptions = {}): Promise<ResolveSuccess & { focused: boolean }> {
@@ -703,32 +713,15 @@ export abstract class BasePage implements IPage {
   }
 
   async dblClick(ref: string, opts: ResolveOptions = {}): Promise<ResolveSuccess> {
-    const resolved = await runResolve(this, ref, opts);
-    const nativeScrolled = await this.tryCdpOnResolvedElement('DOM.scrollIntoViewIfNeeded');
-    const rect = await this.evaluate(boundingRectResolvedJs({ skipScroll: nativeScrolled })) as
-      | { x: number; y: number; w: number; h: number; visible: boolean; visibilityState?: string }
-      | null;
-    if (rect?.visible === true && await this.withRectVisibility(rect.visibilityState, () => this.tryNativeDoubleClick(rect.x, rect.y))) return resolved;
-
-    await this.evaluate(`
-      (() => {
-        const el = window.__resolved;
-        if (!el) throw new Error('No resolved element');
-        if (${nativeScrolled ? 'false' : 'true'}) el.scrollIntoView({ behavior: 'instant', block: 'center' });
-        const rect = el.getBoundingClientRect();
-        const init = {
-          bubbles: true,
-          cancelable: true,
-          view: window,
-          clientX: Math.round(rect.left + rect.width / 2),
-          clientY: Math.round(rect.top + rect.height / 2),
-          button: 0,
-          detail: 2,
-        };
+    return this.dispatchPointerAction(
+      ref,
+      opts,
+      (x, y) => this.tryNativeDoubleClick(x, y),
+      `
+        const init = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, detail: 2 };
         el.dispatchEvent(new MouseEvent('dblclick', init));
-      })()
-    `);
-    return resolved;
+      `,
+    );
   }
 
   private async readCheckableState(): Promise<{
@@ -839,13 +832,8 @@ export abstract class BasePage implements IPage {
     if (typeof cdp !== 'function') {
       throw new Error('File upload requires setFileInput or CDP support from the active browser backend.');
     }
-    await cdp.call(this, 'DOM.enable', {}).catch(() => undefined);
-    const doc = await cdp.call(this, 'DOM.getDocument', {}) as { root?: { nodeId?: unknown } } | null;
-    const rootNodeId = doc?.root?.nodeId;
-    if (typeof rootNodeId !== 'number') throw new Error('DOM.getDocument returned no root node.');
-    const query = await cdp.call(this, 'DOM.querySelector', { nodeId: rootNodeId, selector }) as { nodeId?: unknown } | null;
-    const nodeId = query?.nodeId;
-    if (typeof nodeId !== 'number' || nodeId <= 0) throw new Error(`No element found matching selector: ${selector}`);
+    const nodeId = await this.queryCdpNodeId(cdp, selector);
+    if (nodeId == null) throw new Error(`No element found matching selector: ${selector}`);
     await cdp.call(this, 'DOM.setFileInputFiles', { files, nodeId });
   }
 
@@ -923,15 +911,7 @@ export abstract class BasePage implements IPage {
         ...(info?.accept ? { accept: info.accept } : {}),
       };
     } finally {
-      if (marked) {
-        await this.evaluateWithArgs(`
-          (() => {
-            for (const el of document.querySelectorAll(selector)) {
-              el.removeAttribute(markerAttr);
-            }
-          })()
-        `, { selector, markerAttr }).catch(() => undefined);
-      }
+      if (marked) await this.removeMarkerAttribute(markerAttr, selector);
     }
   }
 
@@ -1020,23 +1000,7 @@ export abstract class BasePage implements IPage {
 
   async fillText(ref: string, text: string, opts: ResolveOptions = {}): Promise<FillTextResult> {
     const resolved = await runResolve(this, ref, opts);
-    let nativeScrolled = false;
-    let nativeFocused = false;
-
-    try {
-      const cdpPrep = await this.tryCdpMethodsOnResolvedElement(['DOM.scrollIntoViewIfNeeded', 'DOM.focus']);
-      nativeScrolled = cdpPrep['DOM.scrollIntoViewIfNeeded'];
-      nativeFocused = cdpPrep['DOM.focus'];
-    } catch {
-      // CDP focus/scroll is best-effort; DOM preparation below remains authoritative.
-    }
-
-    const preparation = await this.evaluate(prepareNativeTypeResolvedJs({
-      skipScroll: nativeScrolled,
-      skipFocus: nativeFocused,
-    })) as
-      | { ok?: boolean; mode?: string; reason?: string; tag?: string }
-      | null;
+    const preparation = await this.prepareResolvedTextInput(true);
 
     if (preparation?.ok !== true) {
       throw new TargetError({
@@ -1135,11 +1099,11 @@ export abstract class BasePage implements IPage {
           // Fallback: fixed sleep
         }
       }
-      await new Promise(resolve => setTimeout(resolve, options * 1000));
+      await this.sleep(options);
       return;
     }
     if (typeof options.time === 'number') {
-      await new Promise(resolve => setTimeout(resolve, options.time! * 1000));
+      await this.sleep(options.time);
       return;
     }
     if (options.selector) {
@@ -1212,9 +1176,9 @@ export abstract class BasePage implements IPage {
     const frames = collectAxFrameRefs(frameTreeResult);
     const childTrees = await Promise.all(frames.map(async (frame): Promise<AxSnapshotTree | null> => {
       if (frame.sessionId) {
-        await cdp.call(this, 'Accessibility.enable', axEnableParams(frame)).catch(() => null);
+        await cdp.call(this, 'Accessibility.enable', axFrameParams(frame, true)).catch(() => null);
       }
-      const tree = await cdp.call(this, 'Accessibility.getFullAXTree', axTreeParams(frame)).catch(() => null);
+      const tree = await cdp.call(this, 'Accessibility.getFullAXTree', axFrameParams(frame)).catch(() => null);
       return tree ? { tree, frame } : null;
     }));
     for (const childTree of childTrees) {
@@ -1343,20 +1307,13 @@ export abstract class CDPBasePage extends BasePage {
   }
 }
 
-function axTreeParams(frame: BrowserRef['frame'] | undefined): Record<string, unknown> {
-  return frame?.frameId
-    ? {
-        frameId: frame.frameId,
-        ...(frame.sessionId ? { sessionId: frame.sessionId } : {}),
-        ...(frame.targetUrl ? { targetUrl: frame.targetUrl } : {}),
-      }
-    : {};
-}
-
-function axEnableParams(frame: BrowserRef['frame'] | undefined): Record<string, unknown> {
-  return frame?.frameId && frame.sessionId
-    ? { frameId: frame.frameId, sessionId: frame.sessionId, ...(frame.targetUrl ? { targetUrl: frame.targetUrl } : {}) }
-    : {};
+function axFrameParams(frame: BrowserRef['frame'] | undefined, requireSession = false): Record<string, unknown> {
+  if (!frame?.frameId || (requireSession && !frame.sessionId)) return {};
+  return {
+    frameId: frame.frameId,
+    ...(frame.sessionId ? { sessionId: frame.sessionId } : {}),
+    ...(frame.targetUrl ? { targetUrl: frame.targetUrl } : {}),
+  };
 }
 
 function collectAxFrameRefs(frameTreeResult: unknown): Array<NonNullable<BrowserRef['frame']>> {

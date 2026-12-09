@@ -4,7 +4,7 @@
  * Provides a typed send() function that posts a Command and returns a Result.
  */
 
-import { sleep } from '../utils.js';
+import { compareSemver, sleep } from '../utils.js';
 import type { SlotGrantData, SlotPolicy } from '../site-slots.js';
 import { BrowserConnectError, CliError, SessionBusyError } from '../errors.js';
 import { COMMAND_RESULT_UNKNOWN_CODE, COMMAND_RESULT_UNKNOWN_HINT } from '../daemon-utils.js';
@@ -70,24 +70,28 @@ export function clearDaemonRunContext(runId: string): void {
  * A direct one-shot POST (no bridge ensure / retry): if it never lands, the
  * daemon's TTL reclaims the lease anyway, so this must never block the caller.
  */
+function postDaemonCommandJson(payload: unknown, timeout: number) {
+  return requestDaemon('/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    timeout,
+  });
+}
+
 export async function releaseSiteSessionLease(params: {
   runId: string;
   session: string;
   surface: 'adapter';
 }): Promise<void> {
   try {
-    await requestDaemon('/command', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: generateId(),
-        action: 'lease-release',
-        runId: params.runId,
-        session: params.session,
-        surface: params.surface,
-      }),
-      timeout: 2000,
-    });
+    await postDaemonCommandJson({
+      id: generateId(),
+      action: 'lease-release',
+      runId: params.runId,
+      session: params.session,
+      surface: params.surface,
+    }, 2000);
   } catch {
     // Best-effort: TTL expiry reclaims the lease if the daemon is unreachable.
   }
@@ -154,25 +158,28 @@ function effectiveCommandTimeoutSeconds(params: Omit<DaemonCommand, 'id' | 'acti
  */
 export const MIN_JOURNAL_EXTENSION_VERSION = '1.0.22';
 
-function versionAtLeast(version: string | null | undefined, min: string): boolean {
-  if (!version) return false;
-  const a = version.replace(/^v/, '').split('-')[0].split('.').map(Number);
-  const b = min.split('.').map(Number);
-  if (a.length < 3 || a.some(Number.isNaN)) return false;
-  for (let i = 0; i < 3; i++) {
-    const d = a[i] - (b[i] ?? 0);
-    if (d !== 0) return d > 0;
-  }
-  return true;
-}
-
 export function supportsCommandJournal(version: string | null | undefined, compatRange: string | null | undefined): boolean {
   // compatRange marks the independently versioned extension line.
-  return !!compatRange && versionAtLeast(version, MIN_JOURNAL_EXTENSION_VERSION);
+  return !!compatRange && !!version && (compareSemver(version, MIN_JOURNAL_EXTENSION_VERSION, 3) ?? -1) >= 0;
 }
 
 /** Error codes meaning the executor's outcome is genuinely unknown — never auto-retry. */
 const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost', 'result_evicted']);
+
+function hasErrorCodeInChain(err: unknown, codes: ReadonlySet<string>, includeErrorsArray: boolean): boolean {
+  const queue: unknown[] = [err];
+  const seen = new Set<unknown>();
+  while (queue.length) {
+    const current = queue.pop();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    const { code, cause, errors } = current as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof code === 'string' && codes.has(code)) return true;
+    if (cause) queue.push(cause);
+    if (includeErrorsArray && Array.isArray(errors)) queue.push(...errors);
+  }
+  return false;
+}
 
 /**
  * True when a thrown error carries an unknown-outcome code — the browser-side
@@ -182,15 +189,7 @@ const UNKNOWN_OUTCOME_CODES = new Set(['command_result_unknown', 'command_lost',
  * chain so a wrapped `BrowserCommandError` is still recognized.
  */
 export function isUnknownOutcomeError(err: unknown): boolean {
-  const seen = new Set<unknown>();
-  let current: unknown = err;
-  while (current && typeof current === 'object' && !seen.has(current)) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string' && UNKNOWN_OUTCOME_CODES.has(code)) return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
+  return hasErrorCodeInChain(err, UNKNOWN_OUTCOME_CODES, false);
 }
 
 /** Max transport attempts for one logical command (same id throughout). */
@@ -212,18 +211,20 @@ const PRE_CONNECT_ERROR_CODES = new Set([
 ]);
 
 function isPreConnectFetchError(err: unknown): boolean {
-  const queue: unknown[] = [err];
-  const seen = new Set<unknown>();
-  while (queue.length) {
-    const current = queue.pop();
-    if (!current || typeof current !== 'object' || seen.has(current)) continue;
-    seen.add(current);
-    const { code, cause, errors } = current as { code?: unknown; cause?: unknown; errors?: unknown };
-    if (typeof code === 'string' && PRE_CONNECT_ERROR_CODES.has(code)) return true;
-    if (cause) queue.push(cause);
-    if (Array.isArray(errors)) queue.push(...errors);
-  }
-  return false;
+  return hasErrorCodeInChain(err, PRE_CONNECT_ERROR_CODES, true);
+}
+
+function unknownOutcomeError(message: string): BrowserCommandError {
+  return new BrowserCommandError(message, COMMAND_RESULT_UNKNOWN_CODE, COMMAND_RESULT_UNKNOWN_HINT);
+}
+
+function commandResultError(result: DaemonResult, fallbackMessage: string): BrowserCommandError {
+  return new BrowserCommandError(
+    result.error ?? fallbackMessage,
+    result.errorCode,
+    result.errorHint,
+    result.teardown,
+  );
 }
 
 export interface DaemonCommand extends Partial<SlotPolicy> {
@@ -424,11 +425,7 @@ async function sendCommandRaw(
 
   for (let attempt = 1; attempt <= TRANSPORT_MAX_ATTEMPTS; attempt++) {
     if (attempt > 1 && Date.now() >= deadlineAt) {
-      throw new BrowserCommandError(
-        'Browser command deadline exhausted across transport retries.',
-        COMMAND_RESULT_UNKNOWN_CODE,
-        COMMAND_RESULT_UNKNOWN_HINT,
-      );
+      throw unknownOutcomeError('Browser command deadline exhausted across transport retries.');
     }
     const remainingMs = Math.max(1000, deadlineAt - Date.now());
     const command: DaemonCommand = {
@@ -451,12 +448,7 @@ async function sendCommandRaw(
       }),
     };
     try {
-      const res = await requestDaemon('/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(command),
-        timeout: remainingMs + httpTimeoutMarginMs,
-      });
+      const res = await postDaemonCommandJson(command, remainingMs + httpTimeoutMarginMs);
 
       const result = (await res.json()) as DaemonResult;
 
@@ -476,33 +468,15 @@ async function sendCommandRaw(
       }
 
       if (result.errorCode && UNKNOWN_OUTCOME_CODES.has(result.errorCode)) {
-        throw new BrowserCommandError(
-          result.error ?? 'Browser command result is unknown',
-          result.errorCode,
-          result.errorHint,
-          result.teardown,
-        );
+        throw commandResultError(result, 'Browser command result is unknown');
       }
 
-      if (isPreDispatchError(result.errorCode) && !ensureUsed) {
-        // Never dispatched — resending the same id is safe on any extension.
+      const isPreDispatch = isPreDispatchError(result.errorCode);
+      if (!ensureUsed && (isPreDispatch || result.errorCode === 'daemon_shutting_down')) {
         ensureUsed = true;
         await ensureBridge();
-        continue;
-      }
-
-      if (result.errorCode === 'daemon_shutting_down' && !ensureUsed) {
-        // The command WAS dispatched and the daemon died before the result
-        // came back. Resending the same id is only safe when the extension
-        // journals ids; otherwise the outcome is genuinely unknown.
-        ensureUsed = true;
-        await ensureBridge();
-        if (executorJournaled) continue;
-        throw new BrowserCommandError(
-          result.error ?? 'Daemon shut down mid-command; the command may have already been applied.',
-          COMMAND_RESULT_UNKNOWN_CODE,
-          COMMAND_RESULT_UNKNOWN_HINT,
-        );
+        if (isPreDispatch || executorJournaled) continue;
+        throw unknownOutcomeError(result.error ?? 'Daemon shut down mid-command; the command may have already been applied.');
       }
 
       const advice = classifyBrowserError(new BrowserCommandError(result.error ?? '', result.errorCode));
@@ -513,21 +487,12 @@ async function sendCommandRaw(
         continue;
       }
 
-      throw new BrowserCommandError(
-        result.error ?? 'Daemon command failed',
-        result.errorCode,
-        result.errorHint,
-        result.teardown,
-      );
+      throw commandResultError(result, 'Daemon command failed');
     } catch (err) {
       if (err instanceof BrowserCommandError || err instanceof BrowserConnectError || err instanceof SessionBusyError) throw err;
 
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new BrowserCommandError(
-          'Browser command timed out client-side; the page may still have applied it.',
-          COMMAND_RESULT_UNKNOWN_CODE,
-          COMMAND_RESULT_UNKNOWN_HINT,
-        );
+        throw unknownOutcomeError('Browser command timed out client-side; the page may still have applied it.');
       }
 
       if (err instanceof TypeError) {
@@ -538,11 +503,7 @@ async function sendCommandRaw(
         // Same-id resend is safe when the request never connected, or when
         // the executor dedupes ids. Otherwise the outcome is unknown.
         if (executorJournaled || isPreConnectFetchError(err)) continue;
-        throw new BrowserCommandError(
-          'Connection to the daemon was lost mid-command; it may have already been applied.',
-          COMMAND_RESULT_UNKNOWN_CODE,
-          COMMAND_RESULT_UNKNOWN_HINT,
-        );
+        throw unknownOutcomeError('Connection to the daemon was lost mid-command; it may have already been applied.');
       }
 
       throw err;

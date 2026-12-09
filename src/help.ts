@@ -133,24 +133,17 @@ export interface RootAdapterGroups {
   sites: readonly string[];
 }
 
-function formatGroupSection(label: string, names: readonly string[]): string[] {
-  if (names.length === 0) return [];
-  return [
-    `${label} (${names.length}):`,
-    wrapCommaList(names),
-    '',
-  ];
-}
-
 export function formatRootAdapterHelpText(groups: RootAdapterGroups): string {
-  const total = groups.sites.length;
-  if (total === 0) return '';
-  const lines: string[] = [''];
-  lines.push(...formatGroupSection('Site adapters', groups.sites));
-  lines.push("Run 'opencli list' for full command details, or 'opencli <site> --help' to inspect one site.");
-  lines.push("Agent tip: use 'opencli <site> --help -f json' for all command args/options in one structured response.");
-  lines.push('');
-  return lines.join('\n');
+  if (groups.sites.length === 0) return '';
+  return [
+    '',
+    `Site adapters (${groups.sites.length}):`,
+    wrapCommaList(groups.sites),
+    '',
+    "Run 'opencli list' for full command details, or 'opencli <site> --help' to inspect one site.",
+    "Agent tip: use 'opencli <site> --help -f json' for all command args/options in one structured response.",
+    '',
+  ].join('\n');
 }
 
 function compactArg(arg: Arg): Record<string, unknown> {
@@ -218,49 +211,23 @@ function compactCommanderOptions(options: readonly CommanderOption[]): OptionSpe
  * so `commanderPath(browserClickCmd)` becomes
  * `['opencli', 'browser', '<session>', 'click']`.
  */
-export function leadingPositionalFromUsage(command: Command): string | null {
-  const usage = (command as Command & { _usage?: string })._usage;
-  if (!usage) return null;
-  const match = usage.match(/^\s*(<[^>]+>)/);
-  return match ? match[1] : null;
-}
-
 function commanderPath(command: Command): string[] {
   const parts: string[] = [];
-  let current: Command | null = command;
-  while (current) {
+  for (let current: Command | null = command; current; current = current.parent) {
     const name = current.name();
-    if (name) {
-      parts.push(name);
-      // If this command declares a leading-positional usage override AND we
-      // have already collected a child name below it, the positional must
-      // appear between this command and the child (i.e. before the names
-      // already collected). parts is in reverse order, so push to the end.
-      const positional = leadingPositionalFromUsage(current);
-      if (positional && parts.length > 1) {
-        // We collected child names first (reverse order). Move them up by one
-        // and put the positional at index `parts.length - 2` so reverse()
-        // places it between this command and the first child name.
-        parts.splice(parts.length - 1, 0, positional);
-      }
-    }
-    current = current.parent;
+    if (name) parts.push(name);
   }
   return parts.reverse();
 }
 
 function commandPathFromRoot(namespaceRoot: Command, command: Command): string[] {
-  const rootPath = commanderPath(namespaceRoot);
-  const commandPath = commanderPath(command);
-  // Strip placeholder positional segments (e.g. `<session>`) from the relative
-  // name so agents can still address subcommands by their leaf name. Display
-  // paths in `command` / `usage` still include the placeholders.
-  return commandPath.slice(rootPath.length).filter(part => !/^<.+>$/.test(part));
+  return commanderPath(command).slice(commanderPath(namespaceRoot).length);
 }
 
 function collectLeafCommands(command: Command): Command[] {
-  if (command.commands.length === 0) return [command];
-  return command.commands.flatMap(child => collectLeafCommands(child));
+  return command.commands.length === 0
+    ? [command]
+    : command.commands.flatMap(collectLeafCommands);
 }
 
 function collectDescendantCommands(command: Command): Command[] {
@@ -285,8 +252,7 @@ function formatCommanderUsage(
   const hasOptions = compactCommanderOptions(command.options).length > 0
     || (opts.namespaceRoot ? compactCommanderOptions(opts.namespaceRoot.options).length > 0 : false)
     || (opts.globalCommand ? compactCommanderOptions(opts.globalCommand.options).length > 0 : false);
-  const optionText = hasOptions ? ' [options]' : '';
-  return `${path}${positionalText ? ` ${positionalText}` : ''}${optionText}`;
+  return `${path}${positionalText ? ` ${positionalText}` : ''}${hasOptions ? ' [options]' : ''}`;
 }
 
 function compactCommanderCommand(
@@ -294,9 +260,8 @@ function compactCommanderCommand(
   command: Command,
   opts: { globalCommand?: Command } = {},
 ): Record<string, unknown> {
-  const relativePath = commandPathFromRoot(namespaceRoot, command);
   return {
-    name: relativePath.join(' '),
+    name: commandPathFromRoot(namespaceRoot, command).join(' '),
     command: commanderPath(command).join(' '),
     usage: formatCommanderUsage(command, { namespaceRoot, globalCommand: opts.globalCommand }),
     description: command.description(),
@@ -306,36 +271,43 @@ function compactCommanderCommand(
   };
 }
 
-export function commanderNamespaceHelpData(
+function commanderHelpEnvelope(
   namespaceRoot: Command,
-  opts: { globalCommand?: Command; description?: string } = {},
+  target: Command,
+  opts: { globalCommand?: Command },
+  body: Record<string, unknown>,
 ): Record<string, unknown> {
-  const leaves = collectLeafCommands(namespaceRoot)
-    .filter(command => command !== namespaceRoot)
-    .sort((a, b) => commandPathFromRoot(namespaceRoot, a).join(' ').localeCompare(commandPathFromRoot(namespaceRoot, b).join(' ')));
-  // Respect commander's `.usage()` override (e.g. `<session> <command> [options]`
-  // on `browser`); fall back to the generic `<command> [args] [options]` form.
-  // Read the private `_usage` field directly because `.usage()` returns the
-  // auto-generated form if no override was set.
-  const commandPath = commanderPath(namespaceRoot).join(' ');
-  const usageOverride = (namespaceRoot as Command & { _usage?: string })._usage;
-  const usage = usageOverride
-    ? `${commandPath} ${usageOverride}`
-    : `${commandPath} <command> [args] [options]`;
   return {
     namespace: namespaceRoot.name(),
-    command: commandPath,
-    usage,
-    description: opts.description ?? namespaceRoot.description(),
-    command_count: leaves.length,
-    commands: leaves.map(command => compactCommanderCommand(namespaceRoot, command, opts)),
+    ...body,
     namespace_options: compactCommanderOptions(namespaceRoot.options),
     ...(opts.globalCommand ? { global_options: compactCommanderOptions(opts.globalCommand.options) } : {}),
     structured_help: {
       formats: ['yaml', 'json'],
-      usage: `${commandPath} --help -f json`,
+      usage: `${commanderPath(target).join(' ')} --help -f json`,
     },
   };
+}
+
+function sortedLeafCommands(namespaceRoot: Command, root: Command): Command[] {
+  return collectLeafCommands(root)
+    .filter(command => command !== root)
+    .sort((a, b) => commandPathFromRoot(namespaceRoot, a).join(' ').localeCompare(commandPathFromRoot(namespaceRoot, b).join(' ')));
+}
+
+export function commanderNamespaceHelpData(
+  namespaceRoot: Command,
+  opts: { globalCommand?: Command; description?: string } = {},
+): Record<string, unknown> {
+  const leaves = sortedLeafCommands(namespaceRoot, namespaceRoot);
+  const commandPath = commanderPath(namespaceRoot).join(' ');
+  return commanderHelpEnvelope(namespaceRoot, namespaceRoot, opts, {
+    command: commandPath,
+    usage: `${commandPath} <command> [args] [options]`,
+    description: opts.description ?? namespaceRoot.description(),
+    command_count: leaves.length,
+    commands: leaves.map(command => compactCommanderCommand(namespaceRoot, command, opts)),
+  });
 }
 
 export function commanderCommandHelpData(
@@ -343,16 +315,7 @@ export function commanderCommandHelpData(
   command: Command,
   opts: { globalCommand?: Command } = {},
 ): Record<string, unknown> {
-  return {
-    namespace: namespaceRoot.name(),
-    ...compactCommanderCommand(namespaceRoot, command, opts),
-    namespace_options: compactCommanderOptions(namespaceRoot.options),
-    ...(opts.globalCommand ? { global_options: compactCommanderOptions(opts.globalCommand.options) } : {}),
-    structured_help: {
-      formats: ['yaml', 'json'],
-      usage: `${commanderPath(command).join(' ')} --help -f json`,
-    },
-  };
+  return commanderHelpEnvelope(namespaceRoot, command, opts, compactCommanderCommand(namespaceRoot, command, opts));
 }
 
 export function commanderGroupHelpData(
@@ -360,24 +323,16 @@ export function commanderGroupHelpData(
   groupCommand: Command,
   opts: { globalCommand?: Command } = {},
 ): Record<string, unknown> {
-  const leaves = collectLeafCommands(groupCommand)
-    .filter(command => command !== groupCommand)
-    .sort((a, b) => commandPathFromRoot(namespaceRoot, a).join(' ').localeCompare(commandPathFromRoot(namespaceRoot, b).join(' ')));
-  return {
-    namespace: namespaceRoot.name(),
+  const leaves = sortedLeafCommands(namespaceRoot, groupCommand);
+  const commandPath = commanderPath(groupCommand).join(' ');
+  return commanderHelpEnvelope(namespaceRoot, groupCommand, opts, {
     group: commandPathFromRoot(namespaceRoot, groupCommand).join(' '),
-    command: commanderPath(groupCommand).join(' '),
-    usage: `${commanderPath(groupCommand).join(' ')} <command> [args] [options]`,
+    command: commandPath,
+    usage: `${commandPath} <command> [args] [options]`,
     description: groupCommand.description(),
     command_count: leaves.length,
     commands: leaves.map(command => compactCommanderCommand(namespaceRoot, command, opts)),
-    namespace_options: compactCommanderOptions(namespaceRoot.options),
-    ...(opts.globalCommand ? { global_options: compactCommanderOptions(opts.globalCommand.options) } : {}),
-    structured_help: {
-      formats: ['yaml', 'json'],
-      usage: `${commanderPath(groupCommand).join(' ')} --help -f json`,
-    },
-  };
+  });
 }
 
 export function installCommanderNamespaceStructuredHelp(
@@ -470,15 +425,25 @@ export function rootHelpData(program: Command, groups: RootAdapterGroups): Recor
   };
 }
 
-export function siteHelpData(site: string, commands: readonly CliCommand[]): Record<string, unknown> {
-  const unique = [...new Map(commands.map(cmd => [fullName(cmd), cmd])).values()]
+function dedupeSortedCommands(commands: readonly CliCommand[]): CliCommand[] {
+  return [...new Map(commands.map(cmd => [fullName(cmd), cmd])).values()]
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function commonOptionFields(hasBrowser: boolean): Record<string, unknown> {
+  return {
+    common_options: COMMON_OPTIONS.map(compactCommonOption),
+    ...(hasBrowser ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
+  };
+}
+
+export function siteHelpData(site: string, commands: readonly CliCommand[]): Record<string, unknown> {
+  const unique = dedupeSortedCommands(commands);
   return {
     site,
     command_count: unique.length,
     commands: unique.map(cmd => compactCommand(cmd)),
-    common_options: COMMON_OPTIONS.map(compactCommonOption),
-    ...(unique.some(cmd => cmd.browser) ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
+    ...commonOptionFields(unique.some(cmd => Boolean(cmd.browser))),
     next: [
       `opencli ${site} <command> --help -f json`,
       `opencli ${site} <command>`,
@@ -490,8 +455,7 @@ export function commandHelpData(cmd: CliCommand): Record<string, unknown> {
   return {
     site: cmd.site,
     ...compactCommand(cmd),
-    common_options: COMMON_OPTIONS.map(compactCommonOption),
-    ...(cmd.browser ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
+    ...commonOptionFields(Boolean(cmd.browser)),
     output_formats: ['table', 'plain', 'yaml', 'json', 'md', 'csv'],
   };
 }
@@ -510,28 +474,29 @@ function formatArgHelp(arg: Arg): string {
   return parts.join('  ');
 }
 
-export function formatCommonOptionsHelpText(): string {
-  const rows = COMMON_OPTIONS.map(option => {
+function formatOptionGroupHelp(
+  title: string,
+  options: readonly (typeof COMMON_OPTIONS[number] | typeof BROWSER_COMMON_OPTIONS[number])[],
+): string {
+  const rows = options.map(option => {
     const details: string[] = [option.help];
     if ('default' in option) details.push(`default: ${option.default}`);
     if ('choices' in option) details.push(`choices: ${option.choices.join(', ')}`);
     return [option.flags, details.join('  ')] as [string, string];
   });
-  return ['Common options:', ...formatRows(rows)].join('\n');
+  return [title, ...formatRows(rows)].join('\n');
+}
+
+export function formatCommonOptionsHelpText(): string {
+  return formatOptionGroupHelp('Common options:', COMMON_OPTIONS);
 }
 
 export function formatBrowserCommonOptionsHelpText(): string {
-  const rows = BROWSER_COMMON_OPTIONS.map(option => {
-    const details: string[] = [option.help];
-    if ('choices' in option) details.push(`choices: ${option.choices.join(', ')}`);
-    return [option.flags, details.join('  ')] as [string, string];
-  });
-  return ['Browser common options:', ...formatRows(rows)].join('\n');
+  return formatOptionGroupHelp('Browser common options:', BROWSER_COMMON_OPTIONS);
 }
 
 export function formatSiteHelpText(site: string, commands: readonly CliCommand[]): string {
-  const unique = [...new Map(commands.map(cmd => [fullName(cmd), cmd])).values()]
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const unique = dedupeSortedCommands(commands);
   const lines: string[] = [
     `Usage: opencli ${site} <command> [args] [options]`,
     '',

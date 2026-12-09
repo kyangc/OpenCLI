@@ -52,6 +52,20 @@ export function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** Compare semver strings (ignoring leading `v` and prerelease suffix). Returns null if malformed. */
+export function compareSemver(a: string, b: string, minParts = 0): number | null {
+  const parse = (v: string) => v.replace(/^v/, '').split('-')[0].split('.').map(Number);
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.length < minParts || pb.length < minParts || pa.some(Number.isNaN) || pb.some(Number.isNaN)) return null;
+  const width = minParts > 0 ? minParts : Math.max(pa.length, pb.length);
+  for (let i = 0; i < width; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 /** Save a base64-encoded string to a file, creating parent directories as needed. */
 export async function saveBase64ToFile(base64: string, filePath: string): Promise<void> {
   const dir = path.dirname(filePath);

@@ -29,7 +29,6 @@ import {
 const isWindows = process.platform === 'win32';
 const LOCAL_PLUGIN_SOURCE_PREFIX = 'local:';
 
-/** Get home directory, respecting HOME environment variable for test isolation. */
 /** Resolve home directory, preferring HOME / USERPROFILE over os.homedir() so test overrides work on Windows too. */
 function getHomeDir(): string {
   return process.env.HOME || process.env.USERPROFILE || os.homedir();
@@ -107,8 +106,6 @@ function toStoredPluginSource(source: PluginSourceRecord): string {
 function toLocalPluginSource(pluginDir: string): string {
   return toStoredPluginSource({ kind: 'local', path: pluginDir });
 }
-
-// isRecord is imported from './utils.js'
 
 function normalizeLegacyMonorepo(
   value: unknown,
@@ -266,13 +263,12 @@ function resolveRemotePluginSource(lockEntry: LockEntry | undefined, dir: string
   return source.url;
 }
 
-function pathExistsSync(p: string): boolean {
-  try {
-    fs.lstatSync(p);
-    return true;
-  } catch {
-    return false;
-  }
+function lstatOrNull(p: string): fs.Stats | null {
+  try { return fs.lstatSync(p); } catch { return null; }
+}
+
+function isSymlinkSync(p: string): boolean {
+  return lstatOrNull(p)?.isSymbolicLink() ?? false;
 }
 
 function resolveRepoContainedPath(repoRoot: string, subPath: string): string {
@@ -284,13 +280,11 @@ function resolveRepoContainedPath(repoRoot: string, subPath: string): string {
 }
 
 function removePathSync(p: string): void {
+  const stat = lstatOrNull(p);
+  if (!stat) return;
   try {
-    const stat = fs.lstatSync(p);
-    if (stat.isSymbolicLink()) {
-      fs.unlinkSync(p);
-      return;
-    }
-    fs.rmSync(p, { recursive: true, force: true });
+    if (stat.isSymbolicLink()) fs.unlinkSync(p);
+    else fs.rmSync(p, { recursive: true, force: true });
   } catch {}
 }
 
@@ -311,17 +305,13 @@ class Transaction {
   commit(): void {
     if (this.#settled) return;
     this.#settled = true;
-    for (const handle of this.#handles) {
-      handle.finalize();
-    }
+    for (const handle of this.#handles) handle.finalize();
   }
 
   rollback(): void {
     if (this.#settled) return;
     this.#settled = true;
-    for (const handle of [...this.#handles].reverse()) {
-      handle.rollback();
-    }
+    for (const handle of [...this.#handles].reverse()) handle.rollback();
   }
 }
 
@@ -337,97 +327,79 @@ function runTransaction<T>(work: (tx: Transaction) => T): T {
   }
 }
 
+function beginReplaceTarget(opts: {
+  dest: string;
+  destExists: boolean;
+  stage: (tempDest: string) => void;
+  remove: (p: string) => void;
+  fsOps?: Pick<typeof fs, 'mkdirSync' | 'renameSync'>;
+  exists?: (p: string) => boolean;
+}): TransactionHandle {
+  const fsOps = opts.fsOps ?? fs;
+  const exists = opts.exists ?? ((p: string) => fs.existsSync(p));
+  fsOps.mkdirSync(path.dirname(opts.dest), { recursive: true });
+
+  const tempDest = createSiblingTempPath(opts.dest, 'tmp');
+  const backupDest = opts.destExists ? createSiblingTempPath(opts.dest, 'bak') : null;
+  let settled = false;
+
+  try {
+    opts.stage(tempDest);
+    if (backupDest) fsOps.renameSync(opts.dest, backupDest);
+    fsOps.renameSync(tempDest, opts.dest);
+  } catch (err) {
+    try { opts.remove(tempDest); } catch {}
+    if (backupDest && !exists(opts.dest)) {
+      try { fsOps.renameSync(backupDest, opts.dest); } catch {}
+    }
+    throw err;
+  }
+
+  return {
+    finalize() {
+      if (settled) return;
+      settled = true;
+      if (backupDest) try { opts.remove(backupDest); } catch {}
+    },
+    rollback() {
+      if (settled) return;
+      settled = true;
+      try { opts.remove(opts.dest); } catch {}
+      if (backupDest && !exists(opts.dest)) {
+        try { fsOps.renameSync(backupDest, opts.dest); } catch {}
+      }
+      try { opts.remove(tempDest); } catch {}
+    },
+  };
+}
+
 function beginReplaceDir(
   stagingDir: string,
   dest: string,
   fsOps: ReplaceDirFsOps = fs,
 ): TransactionHandle {
-  const destExisted = fsOps.existsSync(dest);
-  fsOps.mkdirSync(path.dirname(dest), { recursive: true });
-
-  const tempDest = createSiblingTempPath(dest, 'tmp');
-  const backupDest = destExisted ? createSiblingTempPath(dest, 'bak') : null;
-  let settled = false;
-
-  try {
-    moveDir(stagingDir, tempDest, fsOps);
-    if (backupDest) {
-      fsOps.renameSync(dest, backupDest);
-    }
-    fsOps.renameSync(tempDest, dest);
-  } catch (err) {
-    try { fsOps.rmSync(tempDest, { recursive: true, force: true }); } catch {}
-    if (backupDest && !fsOps.existsSync(dest)) {
-      try { fsOps.renameSync(backupDest, dest); } catch {}
-    }
-    throw err;
-  }
-
-  return {
-    finalize() {
-      if (settled) return;
-      settled = true;
-      if (backupDest) {
-        try { fsOps.rmSync(backupDest, { recursive: true, force: true }); } catch {}
-      }
-    },
-    rollback() {
-      if (settled) return;
-      settled = true;
-      try { fsOps.rmSync(dest, { recursive: true, force: true }); } catch {}
-      if (backupDest) {
-        try { fsOps.renameSync(backupDest, dest); } catch {}
-      }
-      try { fsOps.rmSync(tempDest, { recursive: true, force: true }); } catch {}
-    },
-  };
+  return beginReplaceTarget({
+    dest,
+    destExists: fsOps.existsSync(dest),
+    stage: (tempDest) => moveDir(stagingDir, tempDest, fsOps),
+    remove: (p) => fsOps.rmSync(p, { recursive: true, force: true }),
+    fsOps,
+    exists: (p) => fsOps.existsSync(p),
+  });
 }
 
 function beginReplaceSymlink(target: string, linkPath: string): TransactionHandle {
-  const linkExists = pathExistsSync(linkPath);
+  const linkExists = lstatOrNull(linkPath) !== null;
   if (linkExists && !isSymlinkSync(linkPath)) {
     throw new Error(`Expected monorepo plugin link at ${linkPath} to be a symlink`);
   }
-
-  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
-
-  const tempLink = createSiblingTempPath(linkPath, 'tmp');
-  const backupLink = linkExists ? createSiblingTempPath(linkPath, 'bak') : null;
-  const linkType = isWindows ? 'junction' : 'dir';
-  let settled = false;
-
-  try {
-    fs.symlinkSync(target, tempLink, linkType);
-    if (backupLink) {
-      fs.renameSync(linkPath, backupLink);
-    }
-    fs.renameSync(tempLink, linkPath);
-  } catch (err) {
-    removePathSync(tempLink);
-    if (backupLink && !pathExistsSync(linkPath)) {
-      try { fs.renameSync(backupLink, linkPath); } catch {}
-    }
-    throw err;
-  }
-
-  return {
-    finalize() {
-      if (settled) return;
-      settled = true;
-      if (backupLink) {
-        removePathSync(backupLink);
-      }
-    },
-    rollback() {
-      if (settled) return;
-      settled = true;
-      removePathSync(linkPath);
-      if (backupLink && !pathExistsSync(linkPath)) {
-        try { fs.renameSync(backupLink, linkPath); } catch {}
-      }
-      removePathSync(tempLink);
-    },
-  };
+  return beginReplaceTarget({
+    dest: linkPath,
+    destExists: linkExists,
+    stage: (tempLink) => fs.symlinkSync(target, tempLink, isWindows ? 'junction' : 'dir'),
+    remove: removePathSync,
+    exists: (p) => lstatOrNull(p) !== null,
+  });
 }
 
 // ── Validation helpers ──────────────────────────────────────────────────────
@@ -502,17 +474,29 @@ export function writeLockFile(lock: Record<string, LockEntry>): void {
   writeLockFileWithFs(lock, fs);
 }
 
-/** Get the HEAD commit hash of a git repo directory. */
-export function getCommitHash(dir: string): string | undefined {
+function isCommandTs(file: string): boolean {
+  return file.endsWith('.ts') && !file.endsWith('.d.ts') && !file.endsWith('.test.ts');
+}
+
+function isCommandJs(file: string): boolean {
+  return file.endsWith('.js') && !file.endsWith('.d.js');
+}
+
+function runGit(args: string[], cwd?: string): string | undefined {
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: dir,
+    return execFileSync('git', args, {
+      ...(cwd ? { cwd } : {}),
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     }).trim();
   } catch {
     return undefined;
   }
+}
+
+/** Get the HEAD commit hash of a git repo directory. */
+export function getCommitHash(dir: string): string | undefined {
+  return runGit(['rev-parse', 'HEAD'], dir);
 }
 
 /**
@@ -528,8 +512,8 @@ export function validatePluginStructure(pluginDir: string): ValidationResult {
   }
 
   const files = fs.readdirSync(pluginDir);
-  const hasTs = files.some(f => f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.test.ts'));
-  const hasJs = files.some(f => f.endsWith('.js') && !f.endsWith('.d.js'));
+  const hasTs = files.some(isCommandTs);
+  const hasJs = files.some(isCommandJs);
 
   if (!hasTs && !hasJs) {
     errors.push('No command files found in plugin directory. A plugin must contain at least one .ts or .js command file.');
@@ -705,6 +689,14 @@ function publishMonorepoPlugins(
  *
  * Returns the installed plugin name(s).
  */
+function assertCompat(manifest: PluginManifest | null, hint?: string): void {
+  if (manifest?.opencli && !checkCompatibility(manifest.opencli)) {
+    const msg = `Plugin requires opencli ${manifest.opencli}, but current version is incompatible.`;
+    if (hint) throw new PluginError(msg, hint);
+    throw new Error(msg);
+  }
+}
+
 export function installPlugin(source: string): string | string[] {
   const parsed = parseSource(source);
   if (!parsed) {
@@ -732,21 +724,22 @@ export function installPlugin(source: string): string | string[] {
 
   return withTempClone(parsed.cloneUrl!, (tmpCloneDir) => {
     const manifest = readPluginManifest(tmpCloneDir);
-
-    // Check top-level compatibility
-    if (manifest?.opencli && !checkCompatibility(manifest.opencli)) {
-      throw new Error(
-        `Plugin requires opencli ${manifest.opencli}, but current version is incompatible.`
-      );
-    }
+    assertCompat(manifest);
 
     if (manifest && isMonorepo(manifest)) {
       return installMonorepo(tmpCloneDir, parsed.cloneUrl!, repoName, manifest, subPlugin);
     }
 
-    // Single plugin mode
     return installSinglePlugin(tmpCloneDir, parsed.cloneUrl!, repoName, manifest);
   });
+}
+
+function assertPluginNotInstalled(pluginName: string): string {
+  const targetDir = managedPluginPath(pluginsDir(), pluginName);
+  if (fs.existsSync(targetDir)) {
+    throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
+  }
+  return targetDir;
 }
 
 /** Install a single (non-monorepo) plugin. */
@@ -757,11 +750,7 @@ function installSinglePlugin(
   manifest: PluginManifest | null,
 ): string {
   const pluginName = manifest?.name ?? name;
-  const targetDir = managedPluginPath(pluginsDir(), pluginName);
-
-  if (fs.existsSync(targetDir)) {
-    throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
-  }
+  const targetDir = assertPluginNotInstalled(pluginName);
 
   ensureStandalonePluginReady(cloneDir);
   publishStandalonePlugin(cloneDir, targetDir, (commitHash) => {
@@ -787,27 +776,15 @@ function installLocalPlugin(localPath: string, name: string): string {
   if (!fs.existsSync(localPath)) {
     throw new PluginError(`Local plugin path does not exist: ${localPath}`);
   }
-
-  const stat = fs.statSync(localPath);
-  if (!stat.isDirectory()) {
+  if (!fs.statSync(localPath).isDirectory()) {
     throw new PluginError(`Local plugin path is not a directory: ${localPath}`);
   }
 
   const manifest = readPluginManifest(localPath);
-
-  if (manifest?.opencli && !checkCompatibility(manifest.opencli)) {
-    throw new PluginError(
-      `Plugin requires opencli ${manifest.opencli}, but current version is incompatible.`,
-      'Upgrade opencli to a compatible version.',
-    );
-  }
+  assertCompat(manifest, 'Upgrade opencli to a compatible version.');
 
   const pluginName = manifest?.name ?? name;
-  const targetDir = managedPluginPath(pluginsDir(), pluginName);
-
-  if (fs.existsSync(targetDir)) {
-    throw new PluginError(`Plugin "${pluginName}" is already installed at ${targetDir}`, 'Use "opencli plugin uninstall" first, or pick a different name.');
-  }
+  const targetDir = assertPluginNotInstalled(pluginName);
 
   const validation = validatePluginStructure(localPath);
   if (!validation.valid) {
@@ -815,19 +792,14 @@ function installLocalPlugin(localPath: string, name: string): string {
   }
 
   fs.mkdirSync(pluginsDir(), { recursive: true });
-
   const resolvedPath = path.resolve(localPath);
-  const linkType = isWindows ? 'junction' : 'dir';
-  fs.symlinkSync(resolvedPath, targetDir, linkType);
-
-  installDependencies(localPath);
-  finalizePluginRuntime(localPath);
+  fs.symlinkSync(resolvedPath, targetDir, isWindows ? 'junction' : 'dir');
+  postInstallLifecycle(localPath);
 
   const lock = readLockFile();
-  const commitHash = getCommitHash(localPath);
   upsertLockEntry(lock, pluginName, {
     source: { kind: 'local', path: resolvedPath },
-    commitHash: commitHash ?? 'local',
+    commitHash: getCommitHash(localPath) ?? 'local',
   });
   writeLockFile(lock);
 
@@ -940,17 +912,11 @@ function installMonorepo(
 
   const publishPlugins = eligiblePlugins.map(({ name, entry }) => ({ name, subPath: entry.path }));
 
-  if (repoAlreadyInstalled) {
-    postInstallMonorepoLifecycle(
-      repoDir,
-      eligiblePlugins.map((p) => resolveRepoContainedPath(repoDir, p.entry.path)),
-    );
-  } else {
-    postInstallMonorepoLifecycle(
-      cloneDir,
-      eligiblePlugins.map((p) => resolveRepoContainedPath(cloneDir, p.entry.path)),
-    );
-  }
+  const stageRoot = repoAlreadyInstalled ? repoDir : cloneDir;
+  postInstallMonorepoLifecycle(
+    stageRoot,
+    eligiblePlugins.map((p) => resolveRepoContainedPath(stageRoot, p.entry.path)),
+  );
 
   publishMonorepoPlugins(
     repoDir,
@@ -1107,20 +1073,6 @@ export function uninstallPlugin(name: string): void {
   writeLockFile(lock);
 }
 
-/** Synchronous check if a path is a symlink. */
-function isSymlinkSync(p: string): boolean {
-  try {
-    return fs.lstatSync(p).isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Update a plugin by name (git pull + re-install lifecycle).
- * For monorepo sub-plugins: pulls the monorepo root and re-runs lifecycle
- * for all sub-plugins from the same monorepo.
- */
 export function updatePlugin(name: string): void {
   const targetDir = managedPluginPath(pluginsDir(), name);
   if (!fs.existsSync(targetDir)) {
@@ -1145,21 +1097,9 @@ export function updatePlugin(name: string): void {
       if (!manifest || !isMonorepo(manifest)) {
         throw new Error(`Updated source is no longer a monorepo: ${cloneUrl}`);
       }
+      assertCompat(manifest);
 
-      if (manifest.opencli && !checkCompatibility(manifest.opencli)) {
-        throw new Error(
-          `Plugin requires opencli ${manifest.opencli}, but current version is incompatible.`
-        );
-      }
-
-      const updatedPlugins = collectUpdatedMonorepoPlugins(
-        monoName,
-        lock,
-        manifest,
-        cloneUrl,
-        tmpCloneDir,
-      );
-
+      const updatedPlugins = collectUpdatedMonorepoPlugins(monoName, lock, manifest, cloneUrl, tmpCloneDir);
       if (updatedPlugins.length > 0) {
         postInstallMonorepoLifecycle(
           tmpCloneDir,
@@ -1187,19 +1127,12 @@ export function updatePlugin(name: string): void {
     if (manifest && isMonorepo(manifest)) {
       throw new Error(`Updated source is now a monorepo: ${cloneUrl}`);
     }
-
-    if (manifest?.opencli && !checkCompatibility(manifest.opencli)) {
-      throw new Error(
-        `Plugin requires opencli ${manifest.opencli}, but current version is incompatible.`
-      );
-    }
+    assertCompat(manifest);
 
     ensureStandalonePluginReady(tmpCloneDir);
     publishStandalonePlugin(tmpCloneDir, targetDir, (commitHash) => {
       updateStandaloneLockEntry(lock, name, cloneUrl, lock[name], commitHash);
-      if (commitHash) {
-        writeLockFile(lock);
-      }
+      if (commitHash) writeLockFile(lock);
     });
   });
 }
@@ -1285,15 +1218,11 @@ export function listPlugins(): PluginInfo[] {
 function scanPluginCommands(dir: string): string[] {
   try {
     const files = fs.readdirSync(dir);
-    const names = new Set(
+    return [...new Set(
       files
-        .filter(f =>
-          (f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.test.ts')) ||
-          (f.endsWith('.js') && !f.endsWith('.d.js'))
-        )
-        .map(f => path.basename(f, path.extname(f)))
-    );
-    return [...names];
+        .filter(f => isCommandTs(f) || isCommandJs(f))
+        .map(f => path.basename(f, path.extname(f))),
+    )];
   } catch {
     return [];
   }
@@ -1301,128 +1230,50 @@ function scanPluginCommands(dir: string): string[] {
 
 /** Get git remote origin URL */
 function getPluginSource(dir: string): string | undefined {
-  try {
-    return execFileSync('git', ['config', '--get', 'remote.origin.url'], {
-      cwd: dir,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-  } catch {
-    return undefined;
-  }
+  return runGit(['config', '--get', 'remote.origin.url'], dir);
 }
 
 /** Parse a plugin source string into clone URL, repo name, and optional sub-plugin. */
-function parseSource(
-  source: string,
-): ParsedSource | null {
+function parseSource(source: string): ParsedSource | null {
+  const stripPrefix = (s: string) => s.replace(/^opencli-plugin-/, '');
+  const toLocal = (rawPath: string): ParsedSource => {
+    const localPath = path.resolve(rawPath);
+    return { type: 'local', localPath, name: stripPrefix(path.basename(localPath)) };
+  };
+
   if (source.startsWith('file://')) {
-    try {
-      const localPath = path.resolve(fileURLToPath(source));
-      return {
-        type: 'local',
-        localPath,
-        name: path.basename(localPath).replace(/^opencli-plugin-/, ''),
-      };
-    } catch {
-      return null;
+    try { return toLocal(fileURLToPath(source)); } catch { return null; }
+  }
+  if (path.isAbsolute(source)) return toLocal(source);
+
+  const ghMatch = source.match(/^github:([\w.-]+)\/([\w.-]+)(?:\/([\w.-]+))?$/)
+    ?? source.match(/^https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?$/);
+  if (ghMatch) {
+    const [, user, repo, subPlugin] = ghMatch;
+    return {
+      type: 'git',
+      cloneUrl: `https://github.com/${user}/${repo}.git`,
+      name: stripPrefix(repo),
+      ...(subPlugin ? { subPlugin } : {}),
+    };
+  }
+
+  for (const [pattern, ensureGitSuffix] of [
+    [/^ssh:\/\/[^/]+\/(.*?)(?:\.git)?$/, false],
+    [/^git@[^:]+:(.+?)(?:\.git)?$/, false],
+    [/^https?:\/\/[^/]+\/(.+?)(?:\.git)?$/, true],
+  ] as const) {
+    const m = source.match(pattern);
+    if (m) {
+      const repoSegment = m[1].split('/').pop()!;
+      const cloneUrl = ensureGitSuffix && !source.endsWith('.git') ? `${source}.git` : source;
+      return { type: 'git', cloneUrl, name: stripPrefix(repoSegment) };
     }
-  }
-
-  if (path.isAbsolute(source)) {
-    const localPath = path.resolve(source);
-    return {
-      type: 'local',
-      localPath,
-      name: path.basename(localPath).replace(/^opencli-plugin-/, ''),
-    };
-  }
-
-  // github:user/repo/subplugin  (monorepo specific sub-plugin)
-  const githubSubMatch = source.match(
-    /^github:([\w.-]+)\/([\w.-]+)\/([\w.-]+)$/,
-  );
-  if (githubSubMatch) {
-    const [, user, repo, sub] = githubSubMatch;
-    const name = repo.replace(/^opencli-plugin-/, '');
-    return {
-      type: 'git',
-      cloneUrl: `https://github.com/${user}/${repo}.git`,
-      name,
-      subPlugin: sub,
-    };
-  }
-
-  // github:user/repo
-  const githubMatch = source.match(/^github:([\w.-]+)\/([\w.-]+)$/);
-  if (githubMatch) {
-    const [, user, repo] = githubMatch;
-    const name = repo.replace(/^opencli-plugin-/, '');
-    return {
-      type: 'git',
-      cloneUrl: `https://github.com/${user}/${repo}.git`,
-      name,
-    };
-  }
-
-  // https://github.com/user/repo (or .git)
-  const urlMatch = source.match(
-    /^https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?$/,
-  );
-  if (urlMatch) {
-    const [, user, repo] = urlMatch;
-    const name = repo.replace(/^opencli-plugin-/, '');
-    return {
-      type: 'git',
-      cloneUrl: `https://github.com/${user}/${repo}.git`,
-      name,
-    };
-  }
-
-  // ── Generic git URL support ─────────────────────────────────────────────
-
-  // ssh://git@host/path/to/repo.git
-  const sshUrlMatch = source.match(/^ssh:\/\/[^/]+\/(.*?)(?:\.git)?$/);
-  if (sshUrlMatch) {
-    const pathPart = sshUrlMatch[1];
-    const segments = pathPart.split('/');
-    const repoSegment = segments.pop()!;
-    const name = repoSegment.replace(/^opencli-plugin-/, '');
-    return { type: 'git', cloneUrl: source, name };
-  }
-
-  // git@host:user/repo.git (SCP-style)
-  const scpMatch = source.match(/^git@[^:]+:(.+?)(?:\.git)?$/);
-  if (scpMatch) {
-    const pathPart = scpMatch[1];
-    const segments = pathPart.split('/');
-    const repoSegment = segments.pop()!;
-    const name = repoSegment.replace(/^opencli-plugin-/, '');
-    return { type: 'git', cloneUrl: source, name };
-  }
-
-  // Generic https/http git URL (non-GitHub hosts)
-  const genericHttpMatch = source.match(
-    /^https?:\/\/[^/]+\/(.+?)(?:\.git)?$/,
-  );
-  if (genericHttpMatch) {
-    const pathPart = genericHttpMatch[1];
-    const segments = pathPart.split('/');
-    const repoSegment = segments.pop()!;
-    const name = repoSegment.replace(/^opencli-plugin-/, '');
-    // Ensure clone URL ends with .git
-    const cloneUrl = source.endsWith('.git') ? source : `${source}.git`;
-    return { type: 'git', cloneUrl, name };
   }
 
   return null;
 }
 
-/**
- * Symlink the host opencli package into a plugin's node_modules.
- * This ensures TS plugins resolve '@jackwener/opencli/registry' against
- * the running host installation rather than a stale npm-published version.
- */
 /**
  * Resolve the path to the esbuild CLI executable with fallback strategies.
  */
@@ -1497,10 +1348,7 @@ function transpilePluginTs(pluginDir: string): void {
       return;
     }
 
-    const files = fs.readdirSync(pluginDir);
-    const tsFiles = files.filter(f =>
-      f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.test.ts')
-    );
+    const tsFiles = fs.readdirSync(pluginDir).filter(isCommandTs);
 
     for (const tsFile of tsFiles) {
       const jsFile = tsFile.replace(/\.ts$/, '.js');

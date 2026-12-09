@@ -19,6 +19,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { getOpenCliConfigDir } from './config-paths.js';
 import { IS_FORK_BUILD, PKG_VERSION } from './version.js';
+import { compareSemver } from './utils.js';
 
 function getCacheDir(): string {
   return getOpenCliConfigDir(os.homedir());
@@ -79,21 +80,6 @@ function writeCacheMerge(updates: Partial<UpdateCache>): void {
   }
 }
 
-/** Compare semver strings. Returns true if `a` is strictly newer than `b`. */
-function isNewer(a: string, b: string): boolean {
-  const parse = (v: string) => v.replace(/^v/, '').split('-')[0].split('.').map(Number);
-  const pa = parse(a);
-  const pb = parse(b);
-  if (pa.some(isNaN) || pb.some(isNaN)) return false;
-  const width = Math.max(pa.length, pb.length);
-  for (let i = 0; i < width; i++) {
-    const aPart = pa[i] ?? 0;
-    const bPart = pb[i] ?? 0;
-    if (aPart !== bPart) return aPart > bPart;
-  }
-  return false;
-}
-
 function isCI(): boolean {
   return !!(process.env.CI || process.env.CONTINUOUS_INTEGRATION);
 }
@@ -114,7 +100,7 @@ interface NoticeLines {
 function buildUpdateNotices({ cliVersion, cache, now, isForkBuild = false }: NoticeInputs): NoticeLines {
   if (!cache) return {};
   const lines: NoticeLines = {};
-  if (!isForkBuild && cache.latestVersion && isNewer(cache.latestVersion, cliVersion)) {
+  if (!isForkBuild && cache.latestVersion && (compareSemver(cache.latestVersion, cliVersion) ?? 0) > 0) {
     lines.cli =
       `\n  Update available: v${cliVersion} → v${cache.latestVersion}\n` +
       `  Run: npm install -g @jackwener/opencli\n`;
@@ -125,7 +111,7 @@ function buildUpdateNotices({ cliVersion, cache, now, isForkBuild = false }: Not
     latestExtensionVersion &&
     extensionLastSeenAt &&
     now - extensionLastSeenAt < EXTENSION_STALE_MS &&
-    isNewer(latestExtensionVersion, currentExtensionVersion)
+    (compareSemver(latestExtensionVersion, currentExtensionVersion) ?? 0) > 0
   ) {
     lines.extension =
       `\n  Extension update available: v${currentExtensionVersion} → v${latestExtensionVersion}\n` +

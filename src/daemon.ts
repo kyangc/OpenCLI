@@ -125,7 +125,7 @@ function listSessionActivity(now: number) {
       sessionActivity.delete(key);
       continue;
     }
-    const inFlight = [...pending.values()].some((entry) => entry.activityKey === key);
+    const inFlight = hasPendingMatch((entry) => entry.activityKey === key);
     out.push({ key, ...tracked, inFlight });
   }
   return out;
@@ -143,10 +143,13 @@ const slotAdmission = new SlotAdmission({
   log: (msg) => pushLog({ level: 'info', msg, ts: Date.now() }),
 });
 
-/** A TTL-stale lease holder with a command still in flight is alive, not dead. */
 function runHasPendingWork(runId: string): boolean {
+  return hasPendingMatch((entry) => entry.runId === runId);
+}
+
+function hasPendingMatch(pred: (entry: PendingEntry) => boolean): boolean {
   for (const entry of pending.values()) {
-    if (entry.runId === runId) return true;
+    if (pred(entry)) return true;
   }
   return false;
 }
@@ -178,6 +181,10 @@ class DaemonCommandFailure extends Error {
   ) {
     super(message);
     this.name = 'DaemonCommandFailure';
+  }
+
+  static from(contract: { message: string; errorCode?: string; errorHint?: string; status: number }): DaemonCommandFailure {
+    return new DaemonCommandFailure(contract.message, contract.errorCode, contract.errorHint, contract.status);
   }
 }
 
@@ -262,7 +269,7 @@ function unregisterExtensionConnection(ws: WebSocket): void {
         commandResultUnknownCount++;
         log.warn(`[daemon] Command result unknown after extension disconnect (id=${id}, action=${p.action}, context=${contextId})`);
       }
-      settlePending(id, p, { error: new DaemonCommandFailure(failure.message, failure.errorCode, failure.errorHint, failure.status) });
+      settlePending(id, p, { error: DaemonCommandFailure.from(failure) });
     }
   }
 }
@@ -286,6 +293,10 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+function queryParams(url: string): URLSearchParams {
+  return new URL(url, `http://localhost:${PORT}`).searchParams;
+}
+
 function jsonResponse(
   res: ServerResponse,
   status: number,
@@ -294,6 +305,20 @@ function jsonResponse(
 ): void {
   res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
   res.end(JSON.stringify(data));
+}
+
+function commandFailureResponse(
+  res: ServerResponse,
+  id: unknown,
+  failure: { status: number; errorCode?: string; error?: string; message?: string; errorHint?: string },
+): void {
+  jsonResponse(res, failure.status, {
+    id,
+    ok: false,
+    ...(failure.errorCode ? { errorCode: failure.errorCode } : {}),
+    error: failure.error ?? failure.message ?? 'Daemon command failed',
+    ...(failure.errorHint ? { errorHint: failure.errorHint } : {}),
+  });
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -344,16 +369,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === 'GET' && pathname === '/status') {
     const uptime = process.uptime();
     const mem = process.memoryUsage();
-    const params = new URL(url, `http://localhost:${PORT}`).searchParams;
+    const params = queryParams(url);
     const requestedContextId = params.get('contextId')?.trim() || undefined;
     const preferredContextId = params.get('preferredContextId')?.trim() || undefined;
     const route = resolveExtensionConnection(requestedContextId, preferredContextId);
+    const pendingByContext = new Map<string, number>();
+    for (const entry of pending.values()) {
+      pendingByContext.set(entry.contextId, (pendingByContext.get(entry.contextId) ?? 0) + 1);
+    }
     const profiles = activeProfiles().map((profile) => ({
       contextId: profile.contextId,
       extensionConnected: true,
       extensionVersion: profile.extensionVersion ?? undefined,
       extensionCompatRange: profile.extensionCompatRange ?? undefined,
-      pending: [...pending.values()].filter((entry) => entry.contextId === profile.contextId).length,
+      pending: pendingByContext.get(profile.contextId) ?? 0,
       lastSeenAt: profile.lastSeenAt,
     }));
     jsonResponse(res, 200, {
@@ -380,11 +409,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === 'GET' && pathname === '/logs') {
-    const params = new URL(url, `http://localhost:${PORT}`).searchParams;
-    const level = params.get('level');
-    const filtered = level
-      ? logBuffer.filter(e => e.level === level)
-      : logBuffer;
+    const level = queryParams(url).get('level');
+    const filtered = level ? logBuffer.filter(e => e.level === level) : logBuffer;
     jsonResponse(res, 200, { ok: true, logs: filtered });
     return;
   }
@@ -427,12 +453,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         typeof body.preferredContextId === 'string' ? body.preferredContextId : undefined,
       );
       if (!route.connection) {
-        jsonResponse(res, route.errorCode === 'profile_required' ? 409 : 503, {
-          id: body.id,
-          ok: false,
+        commandFailureResponse(res, body.id, {
+          status: route.errorCode === 'profile_required' ? 409 : 503,
           errorCode: route.errorCode,
           error: route.error,
-          ...(route.errorHint ? { errorHint: route.errorHint } : {}),
+          errorHint: route.errorHint,
         });
         return;
       }
@@ -497,13 +522,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             `[daemon] Session ${key} busy — rejected ${body.command ?? body.action} ` +
             `(runId=${body.runId}); held by ${outcome.holder.command} (runId=${outcome.holder.runId})`,
           );
-          jsonResponse(res, failure.status, {
-            id: body.id,
-            ok: false,
-            errorCode: failure.errorCode,
-            error: failure.message,
-            errorHint: failure.errorHint,
-          });
+          commandFailureResponse(res, body.id, failure);
           return;
         }
         leaseKey = key;
@@ -562,7 +581,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             commandResultUnknownCount++;
             log.warn(`[daemon] Command timed out after dispatch (id=${body.id}, action=${entry.action}, timeout=${timeoutMs}ms)`);
           }
-          settlePending(body.id, entry, { error: new DaemonCommandFailure(failure.message, failure.errorCode, failure.errorHint, failure.status) });
+          settlePending(body.id, entry, { error: DaemonCommandFailure.from(failure) });
         }, timeoutMs);
         const entry: PendingEntry = {
           contextId: route.connection!.contextId,
@@ -578,8 +597,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         pending.set(body.id, entry);
         const failBeforeDispatch = (err: unknown) => {
           if (pending.get(body.id) !== entry) return;
-          const failure = buildCommandDispatchFailure(entry.contextId);
-          settlePending(body.id, entry, { error: new DaemonCommandFailure(failure.message, failure.errorCode, failure.errorHint, failure.status) });
+          settlePending(body.id, entry, { error: DaemonCommandFailure.from(buildCommandDispatchFailure(entry.contextId)) });
           log.warn(`[daemon] Failed to dispatch command ${body.id}: ${err instanceof Error ? err.message : String(err)}`);
         };
         // Once ws accepts the frame, the command may execute even if the
@@ -661,9 +679,8 @@ wss.on('connection', (ws: WebSocket) => {
 
       // Handle log messages from extension
       if (msg.type === 'log') {
-        if (msg.level === 'error') log.error(`[ext] ${msg.msg}`);
-        else if (msg.level === 'warn') log.warn(`[ext] ${msg.msg}`);
-        else log.info(`[ext] ${msg.msg}`);
+        const logFn = msg.level === 'error' ? log.error : msg.level === 'warn' ? log.warn : log.info;
+        logFn(`[ext] ${msg.msg}`);
         pushLog({ level: msg.level, msg: msg.msg, ts: msg.ts ?? Date.now() });
         return;
       }
@@ -689,16 +706,13 @@ wss.on('connection', (ws: WebSocket) => {
     }
   });
 
-  ws.on('close', () => {
-    log.info('[daemon] Extension disconnected');
+  const onWsDisconnect = (logDisconnect: boolean) => {
+    if (logDisconnect) log.info('[daemon] Extension disconnected');
     clearInterval(heartbeatInterval);
     unregisterExtensionConnection(ws);
-  });
-
-  ws.on('error', () => {
-    clearInterval(heartbeatInterval);
-    unregisterExtensionConnection(ws);
-  });
+  };
+  ws.on('close', () => onWsDisconnect(true));
+  ws.on('error', () => onWsDisconnect(false));
 });
 
 // ─── Start ───────────────────────────────────────────────────────────
@@ -731,10 +745,7 @@ function shutdown(): void {
         'The daemon is being replaced; a journaling extension replays the command result on retry.',
         503,
       )
-      : (() => {
-        const contract = buildCommandDispatchFailure(p.contextId);
-        return new DaemonCommandFailure(contract.message, contract.errorCode, contract.errorHint, contract.status);
-      })();
+      : DaemonCommandFailure.from(buildCommandDispatchFailure(p.contextId));
     settlePending(id, p, { error: failure });
   }
   pending.clear();

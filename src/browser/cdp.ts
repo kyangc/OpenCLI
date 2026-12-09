@@ -288,6 +288,15 @@ class CDPPage extends CDPBasePage {
       : cookies;
   }
 
+  private _setDeviceMetrics(width: number, height: number): Promise<unknown> {
+    return this.bridge.send('Emulation.setDeviceMetricsOverride', {
+      mobile: false,
+      width,
+      height,
+      deviceScaleFactor: 1,
+    });
+  }
+
   async screenshot(options: ScreenshotOptions = {}): Promise<string> {
     const fullPage = options.fullPage === true;
     const overrideWidth = options.width && options.width > 0 ? Math.ceil(options.width) : undefined;
@@ -297,32 +306,21 @@ class CDPPage extends CDPBasePage {
 
     if (needsOverride) {
       if (overrideWidth !== undefined && fullPage) {
-        await this.bridge.send('Emulation.setDeviceMetricsOverride', {
-          mobile: false,
-          width: overrideWidth,
-          height: 0,
-          deviceScaleFactor: 1,
-        });
+        await this._setDeviceMetrics(overrideWidth, 0);
       }
       let finalWidth = overrideWidth ?? 0;
       let finalHeight = overrideHeight ?? 0;
       if (fullPage) {
         const metrics = await this.bridge.send('Page.getLayoutMetrics');
         const m = isRecord(metrics) ? metrics : {};
-        const css = isRecord(m.cssContentSize) ? m.cssContentSize : undefined;
-        const fb = isRecord(m.contentSize) ? m.contentSize : undefined;
-        const size = css ?? fb;
+        const size = (isRecord(m.cssContentSize) ? m.cssContentSize : undefined)
+          ?? (isRecord(m.contentSize) ? m.contentSize : undefined);
         if (size && typeof size.width === 'number' && typeof size.height === 'number') {
           if (finalWidth === 0) finalWidth = Math.ceil(size.width);
           finalHeight = Math.ceil(size.height);
         }
       }
-      await this.bridge.send('Emulation.setDeviceMetricsOverride', {
-        mobile: false,
-        width: finalWidth,
-        height: finalHeight,
-        deviceScaleFactor: 1,
-      });
+      await this._setDeviceMetrics(finalWidth, finalHeight);
     }
 
     try {
@@ -355,10 +353,24 @@ class CDPPage extends CDPBasePage {
       const evicted = this._networkEntries.shift();
       if (!evicted) break;
       totalBytes -= entryBytes(evicted.entry);
-      if (this._pendingRequests.get(evicted.entry.requestId) === evicted) {
-        this._pendingRequests.delete(evicted.entry.requestId);
-      }
+      this._clearPendingIfMatch(evicted.entry.requestId, evicted);
     }
+  }
+
+  private _clearPendingIfMatch(requestId: string, record: NetworkCaptureRecord): void {
+    if (this._pendingRequests.get(requestId) === record) {
+      this._pendingRequests.delete(requestId);
+    }
+  }
+
+  private _markMissingResponseBody(record: NetworkCaptureRecord, error: string): void {
+    record.entry.responseBodyMissing = true;
+    record.entry.responseBodyError = error;
+  }
+
+  private _pushConsoleMessage(type: string, text: string): void {
+    this._consoleMessages.push({ type, text, timestamp: Date.now() });
+    if (this._consoleMessages.length > 500) this._consoleMessages.shift();
   }
 
   async startNetworkCapture(pattern: string = ''): Promise<boolean> {
@@ -389,7 +401,7 @@ class CDPPage extends CDPBasePage {
         if (this._pendingRequests.has(p.requestId)) return;
         if (!this._networkCapturePattern || p.request.url.includes(this._networkCapturePattern)) {
           const rawBody = typeof p.request.postData === 'string' ? p.request.postData : '';
-          const bodyTruncated = rawBody.length > CDP_REQUEST_BODY_CAPTURE_LIMIT;
+          const reqBody = sliceCaptureBody(rawBody, CDP_REQUEST_BODY_CAPTURE_LIMIT);
           const record: NetworkCaptureRecord = {
             entry: {
               requestId: p.requestId,
@@ -399,9 +411,9 @@ class CDPPage extends CDPBasePage {
                 Object.entries(p.request.headers ?? {}).map(([name, value]) => [name, String(value)]),
               ),
               requestBodyKind: p.request.hasPostData ? 'string' : 'empty',
-              requestBodyPreview: bodyTruncated ? rawBody.slice(0, CDP_REQUEST_BODY_CAPTURE_LIMIT) : rawBody,
-              requestBodyFullSize: rawBody.length,
-              requestBodyTruncated: bodyTruncated,
+              requestBodyPreview: reqBody.preview,
+              requestBodyFullSize: reqBody.fullSize,
+              requestBodyTruncated: reqBody.truncated,
               timestamp: Date.now(),
             },
             networkTerminal: false,
@@ -416,12 +428,10 @@ class CDPPage extends CDPBasePage {
             void this.bridge.send('Network.getRequestPostData', { requestId: p.requestId }).then((result: unknown) => {
               const postData = (result as { postData?: string } | undefined)?.postData;
               if (typeof postData !== 'string') return;
-              const truncated = postData.length > CDP_REQUEST_BODY_CAPTURE_LIMIT;
-              record.entry.requestBodyPreview = truncated
-                ? postData.slice(0, CDP_REQUEST_BODY_CAPTURE_LIMIT)
-                : postData;
-              record.entry.requestBodyFullSize = postData.length;
-              record.entry.requestBodyTruncated = truncated;
+              const fetched = sliceCaptureBody(postData, CDP_REQUEST_BODY_CAPTURE_LIMIT);
+              record.entry.requestBodyPreview = fetched.preview;
+              record.entry.requestBodyFullSize = fetched.fullSize;
+              record.entry.requestBodyTruncated = fetched.truncated;
               this._enforceNetworkCaptureBudget();
             }).catch(() => {
               // Some request types do not expose post data.
@@ -452,30 +462,25 @@ class CDPPage extends CDPBasePage {
           void this.bridge.send('Network.getResponseBody', { requestId: p.requestId }).then((result: unknown) => {
             const r = result as { body?: string; base64Encoded?: boolean } | undefined;
             if (typeof r?.body === 'string') {
-              const fullSize = r.body.length;
-              const truncated = fullSize > CDP_RESPONSE_BODY_CAPTURE_LIMIT;
-              const body = truncated ? r.body.slice(0, CDP_RESPONSE_BODY_CAPTURE_LIMIT) : r.body;
-              record.entry.responsePreview = r.base64Encoded ? `base64:${body}` : body;
-              record.entry.responseBodyFullSize = fullSize;
-              record.entry.responseBodyTruncated = truncated;
+              const sliced = sliceCaptureBody(r.body, CDP_RESPONSE_BODY_CAPTURE_LIMIT);
+              record.entry.responsePreview = r.base64Encoded ? `base64:${sliced.preview}` : sliced.preview;
+              record.entry.responseBodyFullSize = sliced.fullSize;
+              record.entry.responseBodyTruncated = sliced.truncated;
               this._enforceNetworkCaptureBudget();
             } else {
-              record.entry.responseBodyMissing = true;
-              record.entry.responseBodyError = 'Response body unavailable';
+              this._markMissingResponseBody(record, 'Response body unavailable');
             }
           }).catch((err) => {
-            record.entry.responseBodyMissing = true;
-            record.entry.responseBodyError = err instanceof Error ? err.message : String(err);
+            const msg = err instanceof Error ? err.message : String(err);
+            this._markMissingResponseBody(record, msg);
             // Body unavailable for some requests (e.g. uploads) — non-fatal
             if (process.env.OPENCLI_VERBOSE) {
               // eslint-disable-next-line no-console
-              console.error(`[cdp] getResponseBody failed for ${p.requestId}:`, err instanceof Error ? err.message : err);
+              console.error(`[cdp] getResponseBody failed for ${p.requestId}:`, msg);
             }
           }).finally(() => {
             record.pendingBodyFetches -= 1;
-            if (this._pendingRequests.get(p.requestId) === record) {
-              this._pendingRequests.delete(p.requestId);
-            }
+            this._clearPendingIfMatch(p.requestId, record);
           });
         }
       });
@@ -484,12 +489,9 @@ class CDPPage extends CDPBasePage {
         const p = params as { requestId: string; errorText?: string };
         const record = this._pendingRequests.get(p.requestId);
         if (!record || record.networkTerminal) return;
-        record.entry.responseBodyMissing = true;
-        record.entry.responseBodyError = p.errorText || 'Network loading failed';
+        this._markMissingResponseBody(record, p.errorText || 'Network loading failed');
         record.networkTerminal = true;
-        if (this._pendingRequests.get(p.requestId) === record) {
-          this._pendingRequests.delete(p.requestId);
-        }
+        this._clearPendingIfMatch(p.requestId, record);
       });
 
       this._networkCapturing = true;
@@ -519,21 +521,17 @@ class CDPPage extends CDPBasePage {
       this.bridge.on('Runtime.consoleAPICalled', (params: unknown) => {
         const p = params as { type: string; args: Array<{ value?: unknown; description?: string }>; timestamp: number };
         const text = (p.args || []).map(a => a.value !== undefined ? String(a.value) : (a.description || '')).join(' ');
-        this._consoleMessages.push({ type: p.type, text, timestamp: Date.now() });
-        if (this._consoleMessages.length > 500) this._consoleMessages.shift();
+        this._pushConsoleMessage(p.type, text);
       });
       // Capture uncaught exceptions as error-level messages
       this.bridge.on('Runtime.exceptionThrown', (params: unknown) => {
         const p = params as { timestamp: number; exceptionDetails?: { exception?: { description?: string }; text?: string } };
         const desc = p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || 'Unknown exception';
-        this._consoleMessages.push({ type: 'error', text: desc, timestamp: Date.now() });
-        if (this._consoleMessages.length > 500) this._consoleMessages.shift();
+        this._pushConsoleMessage('error', desc);
       });
       this._consoleCapturing = true;
     }
     if (level === 'all') return [...this._consoleMessages];
-    // 'error' level includes both console.error() and uncaught exceptions
-    if (level === 'error') return this._consoleMessages.filter(m => m.type === 'error');
     return this._consoleMessages.filter(m => m.type === level);
   }
 
@@ -552,6 +550,15 @@ class CDPPage extends CDPBasePage {
   async insertText(text: string): Promise<void> {
     await this.nativeType(text);
   }
+}
+
+function sliceCaptureBody(raw: string, limit: number): { preview: string; fullSize: number; truncated: boolean } {
+  const truncated = raw.length > limit;
+  return {
+    preview: truncated ? raw.slice(0, limit) : raw,
+    fullSize: raw.length,
+    truncated,
+  };
 }
 
 function isCookie(value: unknown): value is BrowserCookie {

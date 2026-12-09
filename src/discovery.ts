@@ -249,6 +249,68 @@ async function collectRelativeImportDeps(baseDir: string, source: string): Promi
   return deps;
 }
 
+async function scanJsCandidate(
+  filePath: string,
+  relPath: string,
+  baseDir: string,
+): Promise<ScannedJsCandidate | null> {
+  try {
+    const [stat, source] = await Promise.all([
+      fs.promises.stat(filePath),
+      fs.promises.readFile(filePath, 'utf-8'),
+    ]);
+    const isCli = PLUGIN_MODULE_PATTERN.test(source);
+    const deps = isCli ? await collectRelativeImportDeps(baseDir, source) : [];
+    return { relPath, filePath, mtimeMs: stat.mtimeMs, size: stat.size, source, isCli, deps };
+  } catch {
+    return null;
+  }
+}
+
+async function importAndCollectCacheEntries(
+  candidates: readonly ScannedJsCandidate[],
+  registry: Map<string, CliCommand>,
+  cacheEntries: ManifestEntry[],
+  eagerFiles: string[],
+  onError: (candidate: ScannedJsCandidate, err: unknown) => void,
+): Promise<boolean> {
+  let hadLoadError = false;
+  for (const candidate of candidates) {
+    if (!candidate.isCli) continue;
+    const before = new Map(registry.entries());
+    let importedOk = true;
+    await import(pathToFileURL(candidate.filePath).href).catch((err) => {
+      importedOk = false;
+      hadLoadError = true;
+      onError(candidate, err);
+    });
+    if (!importedOk) continue;
+
+    const addedCmds: CliCommand[] = [];
+    const seenCmds = new Set<CliCommand>();
+    for (const [key, cmd] of registry.entries()) {
+      if (seenCmds.has(cmd)) continue;
+      const prev = before.get(key);
+      if (!prev || prev !== cmd) {
+        seenCmds.add(cmd);
+        addedCmds.push(cmd);
+      }
+    }
+    const isEager = EAGER_HOOK_PATTERN.test(candidate.source ?? '')
+      || addedCmds.some((cmd) => (
+        typeof cmd.validateArgs === 'function'
+        || typeof cmd.footerExtra === 'function'
+        || cmd.authStatus !== undefined
+      ));
+    if (isEager) {
+      eagerFiles.push(candidate.relPath);
+    } else {
+      for (const cmd of addedCmds) cacheEntries.push(toUserCacheManifestEntry(cmd, candidate.relPath));
+    }
+  }
+  return hadLoadError;
+}
+
 async function scanUserJsCandidates(dir: string, entries: fs.Dirent[]): Promise<ScannedJsCandidate[]> {
   const siteDirs = entries
     .filter((entry) => entry.isDirectory())
@@ -259,19 +321,8 @@ async function scanUserJsCandidates(dir: string, entries: fs.Dirent[]): Promise<
     const files = (await fs.promises.readdir(siteDir)).sort();
     await Promise.all(files.map(async (file) => {
       if (!file.endsWith('.js') || file.endsWith('.d.js') || file.endsWith('.test.js')) return;
-      const filePath = path.join(siteDir, file);
-      const relPath = `${entry.name}/${file}`;
-      try {
-        const [stat, source] = await Promise.all([
-          fs.promises.stat(filePath),
-          fs.promises.readFile(filePath, 'utf-8'),
-        ]);
-        const isCli = PLUGIN_MODULE_PATTERN.test(source);
-        const deps = isCli ? await collectRelativeImportDeps(siteDir, source) : [];
-        candidates.push({ relPath, filePath, mtimeMs: stat.mtimeMs, size: stat.size, source, isCli, deps });
-      } catch {
-        // Ignore transient/unreadable files; regular scan handles errors.
-      }
+      const scanned = await scanJsCandidate(path.join(siteDir, file), `${entry.name}/${file}`, siteDir);
+      if (scanned) candidates.push(scanned);
     }));
   }));
   candidates.sort((a, b) => a.relPath.localeCompare(b.relPath));
@@ -344,43 +395,13 @@ async function discoverClisFromFs(dir: string, opts: DiscoverClisOptions = {}): 
 
     const cacheEntries: ManifestEntry[] = [];
     const eagerFiles: string[] = [];
-    let hadLoadError = false;
-    const registry = getRegistry();
-    for (const candidate of candidates) {
-      if (!candidate.isCli) continue;
-      const before = new Map(registry.entries());
-      let importedOk = true;
-      await import(pathToFileURL(candidate.filePath).href).catch((err) => {
-        importedOk = false;
-        hadLoadError = true;
-        log.warn(`Failed to load module ${candidate.filePath}: ${getErrorMessage(err)}`);
-      });
-      if (!importedOk) continue;
-
-      const addedCmds: CliCommand[] = [];
-      const seenCmds = new Set<CliCommand>();
-      for (const [key, cmd] of registry.entries()) {
-        if (seenCmds.has(cmd)) continue;
-        const prev = before.get(key);
-        if (!prev || prev !== cmd) {
-          seenCmds.add(cmd);
-          addedCmds.push(cmd);
-        }
-      }
-      const isEager = EAGER_HOOK_PATTERN.test(candidate.source ?? '')
-        || addedCmds.some((cmd) => (
-          typeof cmd.validateArgs === 'function'
-          || typeof cmd.footerExtra === 'function'
-          || cmd.authStatus !== undefined
-        ));
-      if (isEager) {
-        eagerFiles.push(candidate.relPath);
-      } else {
-        for (const cmd of addedCmds) {
-          cacheEntries.push(toUserCacheManifestEntry(cmd, candidate.relPath));
-        }
-      }
-    }
+    const hadLoadError = await importAndCollectCacheEntries(
+      candidates,
+      getRegistry(),
+      cacheEntries,
+      eagerFiles,
+      (candidate, err) => log.warn(`Failed to load module ${candidate.filePath}: ${getErrorMessage(err)}`),
+    );
     if (!hadLoadError) {
       await writeUserCliCache(opts.cacheFile, {
         version: 1,
@@ -461,19 +482,8 @@ export async function discoverPlugins(
           return;
         }
         if (!file.endsWith('.js') || file.endsWith('.d.js')) return;
-        const filePath = path.join(pluginDir, file);
-        const relPath = `${entry.name}/${file}`;
-        try {
-          const [stat, source] = await Promise.all([
-            fs.promises.stat(filePath),
-            fs.promises.readFile(filePath, 'utf-8'),
-          ]);
-          const isCli = PLUGIN_MODULE_PATTERN.test(source);
-          const deps = isCli ? await collectRelativeImportDeps(pluginDir, source) : [];
-          jsCandidates.push({ relPath, filePath, mtimeMs: stat.mtimeMs, size: stat.size, source, isCli, deps });
-        } catch {
-          // Ignore transient/unreadable files
-        }
+        const scanned = await scanJsCandidate(path.join(pluginDir, file), `${entry.name}/${file}`, pluginDir);
+        if (scanned) jsCandidates.push(scanned);
       }));
       jsCandidates.sort((a, b) => a.relPath.localeCompare(b.relPath));
       return { entry, pluginDir, jsCandidates };
@@ -527,39 +537,14 @@ export async function discoverPlugins(
         hadLoadError = true;
         continue;
       }
-      for (const candidate of cliCandidates) {
-        const before = new Map(registry.entries());
-        let importedOk = true;
-        await import(pathToFileURL(candidate.filePath).href).catch((err) => {
-          importedOk = false;
-          hadLoadError = true;
-          log.warn(`Plugin ${candidate.relPath}: ${getErrorMessage(err)}`);
-        });
-        if (!importedOk) continue;
-
-        const addedCmds: CliCommand[] = [];
-        const seenCmds = new Set<CliCommand>();
-        for (const [key, cmd] of registry.entries()) {
-          if (seenCmds.has(cmd)) continue;
-          const prev = before.get(key);
-          if (!prev || prev !== cmd) {
-            seenCmds.add(cmd);
-            addedCmds.push(cmd);
-          }
-        }
-        const isEager = EAGER_HOOK_PATTERN.test(candidate.source ?? '')
-          || addedCmds.some((cmd) => (
-            typeof cmd.validateArgs === 'function'
-            || typeof cmd.footerExtra === 'function'
-            || cmd.authStatus !== undefined
-          ));
-        if (isEager) {
-          eagerFiles.push(candidate.relPath);
-        } else {
-          for (const cmd of addedCmds) {
-            cacheEntries.push(toUserCacheManifestEntry(cmd, candidate.relPath));
-          }
-        }
+      if (await importAndCollectCacheEntries(
+        cliCandidates,
+        registry,
+        cacheEntries,
+        eagerFiles,
+        (candidate, err) => log.warn(`Plugin ${candidate.relPath}: ${getErrorMessage(err)}`),
+      )) {
+        hadLoadError = true;
       }
     }
 
@@ -635,14 +620,6 @@ async function warnIgnoredYamlAdaptersInCliRoot(dir: string, manifestFiles?: Set
   for (const message of messages) {
     if (message) log.warn(message);
   }
-}
-
-async function warnIgnoredYamlAdaptersInFlatDir(
-  dir: string,
-  options: { owner: string; manifestFiles?: Set<string>; pluginMode?: boolean },
-): Promise<void> {
-  const message = await collectIgnoredYamlAdaptersWarning(dir, options);
-  if (message) log.warn(message);
 }
 
 async function collectIgnoredYamlAdaptersWarning(

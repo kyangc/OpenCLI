@@ -1,6 +1,5 @@
 import { Command } from 'commander';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT_CODES } from '../errors.js';
@@ -8,12 +7,10 @@ import { installCommanderNamespaceStructuredHelp } from '../help.js';
 import { findPackageRoot, getBuiltEntryCandidates } from '../package-paths.js';
 import { getUserClisDir } from '../config-paths.js';
 import { getRegistry } from '../registry.js';
-
-
 import { emitFailure, emitResult } from '../command-output.js';
+
 const CLI_FILE = fileURLToPath(import.meta.url);
-const STATIC_IMPORT_SPECIFIER_RE = /^\s*(?:import\s+(?:[^;]*?\s+from\s*)?|export\s+(?:\*(?:\s+as\s+[\w$]+)?|{[^;]*?})\s+from\s*)['"]([^'"]+)['"]/gm;
-const DYNAMIC_IMPORT_SPECIFIER_RE = /(?:^|[^\w$])import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+const IMPORT_SPECIFIER_RE = /(?:^\s*(?:import\s+(?:[^;]*?\s+from\s*)?|export\s+(?:\*(?:\s+as\s+[\w$]+)?|{[^;]*?})\s+from\s*)|(?:^|[^\w$])import\s*\(\s*)['"]([^'"]+)['"]/gm;
 
 function isPathInside(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
@@ -21,66 +18,45 @@ function isPathInside(child: string, parent: string): boolean {
 }
 
 function listJsFiles(dir: string): string[] {
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  const files: string[] = [];
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listJsFiles(fullPath));
-    } else if (entry.isFile() && entry.name.endsWith('.js')) {
-      files.push(fullPath);
-    }
-  }
-  return files;
+  return fs.readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter(e => e.isFile() && e.name.endsWith('.js'))
+    .map(e => path.join(e.parentPath ?? dir, e.name));
 }
 
-function extractImportSpecifiers(source: string): string[] {
-  const specifiers: string[] = [];
-  for (const pattern of [STATIC_IMPORT_SPECIFIER_RE, DYNAMIC_IMPORT_SPECIFIER_RE]) {
-    pattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(source)) !== null) {
-      specifiers.push(match[1]);
-    }
-  }
-  return specifiers;
-}
-
-function resolveImportTarget(importerPath: string, specifier: string): string | null {
-  if (!specifier.startsWith('.')) return null;
-  const base = path.resolve(path.dirname(importerPath), specifier);
-  const candidates = path.extname(base) ? [base] : [base, `${base}.js`, path.join(base, 'index.js')];
-  return candidates.find(candidate => fs.existsSync(candidate)) ?? base;
-}
-
-function collectRepoSharedDependencies(entryDir: string, sharedDir: string): string[] {
-  const pending = listJsFiles(entryDir);
-  const seenFiles = new Set<string>();
-  const sharedDeps = new Set<string>();
-
-  for (let index = 0;index < pending.length;index += 1) {
-    const filePath = pending[index];
-    if (seenFiles.has(filePath)) continue;
-    seenFiles.add(filePath);
-
-    const source = fs.readFileSync(filePath, 'utf-8');
-    for (const specifier of extractImportSpecifiers(source)) {
-      const resolved = resolveImportTarget(filePath, specifier);
-      if (!resolved || !isPathInside(resolved, sharedDir)) continue;
-      sharedDeps.add(resolved);
-      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) pending.push(resolved);
-      else if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) pending.push(...listJsFiles(resolved));
-    }
-  }
-
-  return [...sharedDeps].sort();
+function listSubdirs(dir: string): string[] {
+  return fs.readdirSync(dir, { withFileTypes: true })
+    .filter(e => e.isDirectory())
+    .map(e => e.name)
+    .sort();
 }
 
 function copyEjectedRepoSharedDependencies(builtinSiteDir: string, builtinSharedDir: string, userClisDir: string): void {
-  const sharedDeps = collectRepoSharedDependencies(builtinSiteDir, builtinSharedDir);
-  for (const source of sharedDeps) {
-    const relative = path.relative(builtinSharedDir, source);
-    const target = path.join(userClisDir, '_shared', relative);
+  const pending = listJsFiles(builtinSiteDir);
+  const seenFiles = new Set<string>();
+  const sharedDeps = new Set<string>();
+
+  for (let i = 0; i < pending.length; i += 1) {
+    const filePath = pending[i];
+    if (seenFiles.has(filePath)) continue;
+    seenFiles.add(filePath);
+    const source = fs.readFileSync(filePath, 'utf-8');
+    for (const match of source.matchAll(IMPORT_SPECIFIER_RE)) {
+      const specifier = match[1];
+      if (!specifier.startsWith('.')) continue;
+      const base = path.resolve(path.dirname(filePath), specifier);
+      const candidates = path.extname(base) ? [base] : [base, `${base}.js`, path.join(base, 'index.js')];
+      const resolved = candidates.find(c => fs.existsSync(c)) ?? base;
+      if (!isPathInside(resolved, builtinSharedDir)) continue;
+      sharedDeps.add(resolved);
+      if (fs.existsSync(resolved)) {
+        if (fs.statSync(resolved).isFile()) pending.push(resolved);
+        else if (fs.statSync(resolved).isDirectory()) pending.push(...listJsFiles(resolved));
+      }
+    }
+  }
+
+  for (const source of [...sharedDeps].sort()) {
+    const target = path.join(userClisDir, '_shared', path.relative(builtinSharedDir, source));
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.cpSync(source, target, { recursive: true });
   }
@@ -112,18 +88,12 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
   adapterCmd
     .command('status')
     .description('Show which sites have local overrides vs using official baseline')
-    .action(async () => {
+    .action(() => {
       const userClisDir = USER_CLIS || getUserClisDir();
-      const builtinClisDir = BUILTIN_CLIS;
       try {
-        const userEntries = await fs.promises.readdir(userClisDir, { withFileTypes: true });
-        const userSites = userEntries.filter(e => e.isDirectory()).map(e => e.name).sort();
+        const userSites = listSubdirs(userClisDir);
         let builtinSites: string[] = [];
-        try {
-          const builtinEntries = await fs.promises.readdir(builtinClisDir, { withFileTypes: true });
-          builtinSites = builtinEntries.filter(e => e.isDirectory()).map(e => e.name).sort();
-        } catch { /* no builtin dir */ }
-
+        try { builtinSites = listSubdirs(BUILTIN_CLIS); } catch { /* no builtin dir */ }
         emitResult({ overrides: userSites.map(site => ({ site, kind: builtinSites.includes(site) ? 'override' : 'custom' })), builtinSites: builtinSites.length });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') emitResult({ overrides: [] });
@@ -135,28 +105,23 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
     .command('eject')
     .description('Copy an official adapter to ~/.opencli/clis/ for local editing')
     .argument('<site>', 'Site name (e.g. twitter, bilibili)')
-    .action(async (site: string) => {
+    .action((site: string) => {
       if (!/^[a-zA-Z0-9_-]+$/.test(site)) { emitFailure({ code: 'usage_error', message: 'Invalid site name.' }); return; }
       const userClisDir = USER_CLIS || getUserClisDir();
       const builtinSiteDir = path.join(BUILTIN_CLIS, site);
-      const builtinSharedDir = path.join(BUILTIN_CLIS, '_shared');
       const userSiteDir = path.join(userClisDir, site);
 
-      try {
-        await fs.promises.access(builtinSiteDir);
-      } catch {
+      if (!fs.existsSync(builtinSiteDir)) {
         emitFailure(`Error: Site "${site}" not found in official adapters.`, EXIT_CODES.USAGE_ERROR);
         return;
       }
-
-      try {
-        await fs.promises.access(userSiteDir);
+      if (fs.existsSync(userSiteDir)) {
         emitFailure(`Site "${site}" already exists in ~/.opencli/clis/. Use "opencli adapter reset ${site}" first to restore official version.`, EXIT_CODES.USAGE_ERROR);
         return;
-      } catch { /* good, doesn't exist yet */ }
+      }
 
       fs.cpSync(builtinSiteDir, userSiteDir, { recursive: true });
-      copyEjectedRepoSharedDependencies(builtinSiteDir, builtinSharedDir, userClisDir);
+      copyEjectedRepoSharedDependencies(builtinSiteDir, path.join(BUILTIN_CLIS, '_shared'), userClisDir);
       emitResult({ site, directory: userSiteDir });
     });
 
@@ -165,22 +130,17 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
     .description('Remove local override and restore official adapter version')
     .argument('[site]', 'Site name (e.g. twitter, bilibili)')
     .option('--all', 'Reset all local overrides')
-    .action(async (site: string | undefined, opts: { all?: boolean }) => {
+    .action((site: string | undefined, opts: { all?: boolean }) => {
       if ((site && !/^[a-zA-Z0-9_-]+$/.test(site)) || (site && opts.all)) { emitFailure({ code: 'usage_error', message: 'Use a site name or --all.' }); return; }
       const userClisDir = USER_CLIS || getUserClisDir();
 
       if (opts.all) {
         try {
-          const userEntries = await fs.promises.readdir(userClisDir, { withFileTypes: true });
-          const dirs = userEntries.filter(e => e.isDirectory());
-          if (dirs.length === 0) {
-            emitResult({ reset: [] });
-            return;
-          }
+          const dirs = listSubdirs(userClisDir);
           for (const dir of dirs) {
-            fs.rmSync(path.join(userClisDir, dir.name), { recursive: true, force: true });
+            fs.rmSync(path.join(userClisDir, dir), { recursive: true, force: true });
           }
-          emitResult({ reset: dirs.map(dir => dir.name) });
+          emitResult({ reset: dirs });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') emitResult({ reset: [] });
           else emitFailure(error);
@@ -194,9 +154,7 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
       }
 
       const userSiteDir = path.join(userClisDir, site);
-      try {
-        await fs.promises.access(userSiteDir);
-      } catch {
+      if (!fs.existsSync(userSiteDir)) {
         emitFailure(`Site "${site}" has no local override.`);
         return;
       }
@@ -211,7 +169,7 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
   adapterCmd.command('init')
     .argument('<name>', 'Adapter name in site/command format (e.g. hn/top)')
     .description('Generate adapter scaffold in ~/.opencli/clis/')
-    .action(async (name: string) => {
+    .action((name: string) => {
       try {
         const parts = name.split('/');
         if (parts.length !== 2 || !parts[0] || !parts[1]) {
@@ -224,8 +182,6 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
           return;
         }
 
-        const fs = await import('node:fs');
-        const path = await import('node:path');
         const dir = path.join(USER_CLIS || getUserClisDir(), site);
         const filePath = path.join(dir, `${command}.js`);
 
@@ -233,8 +189,6 @@ export function registerAdapterCommands(program: Command, BUILTIN_CLIS: string, 
           emitResult({ file: filePath, created: false });
           return;
         }
-
-        const domain = site;
 
         const template = `import { cli, Strategy } from '@jackwener/opencli/registry';
 
@@ -244,7 +198,7 @@ cli({
   description: '', // TODO: describe what this command does
   access: 'read',  // TODO: 'read' for queries, 'write' for remote/account state changes
   example: 'opencli ${site} ${command}',
-  domain: '${domain}',
+  domain: '${site}',
   strategy: Strategy.PUBLIC, // TODO: PUBLIC (no auth), COOKIE (needs login), UI (DOM interaction)
   browser: false,            // TODO: set true if needs browser
   args: [
@@ -375,18 +329,10 @@ export function resolveBrowserVerifyInvocation(opts: {
   }
 
   const localTsxBin = path.join(projectRoot, 'node_modules', '.bin', platform === 'win32' ? 'tsx.cmd' : 'tsx');
-  if (fileExists(localTsxBin)) {
-    return {
-      binary: localTsxBin,
-      args: [sourceEntry],
-      cwd: projectRoot,
-      ...(platform === 'win32' ? { shell: true } : {}),
-    };
-  }
-
+  const hasLocalTsx = fileExists(localTsxBin);
   return {
-    binary: platform === 'win32' ? 'npx.cmd' : 'npx',
-    args: ['tsx', sourceEntry],
+    binary: hasLocalTsx ? localTsxBin : (platform === 'win32' ? 'npx.cmd' : 'npx'),
+    args: hasLocalTsx ? [sourceEntry] : ['tsx', sourceEntry],
     cwd: projectRoot,
     ...(platform === 'win32' ? { shell: true } : {}),
   };

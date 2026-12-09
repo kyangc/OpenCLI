@@ -14,36 +14,20 @@ import type { BrowserProfileStatus } from './browser/daemon-transport.js';
 import { aliasForContextId, loadProfileConfig, profileRouteParams, resolveProfileSelection } from './browser/profile.js';
 import { formatDaemonVersion, isDaemonStale, staleDaemonIssue } from './browser/daemon-version.js';
 import { findShadowedUserAdapters, formatAdapterShadowIssue, type AdapterShadow } from './adapter-shadow.js';
+import { compareSemver } from './utils.js';
 
 const DOCTOR_LIVE_TIMEOUT_SECONDS = 8;
 const DOCTOR_SESSION = '__doctor__';
 
-/** Parse a semver string into [major, minor, patch]. Returns null on invalid input. */
-function parseSemver(v: string): [number, number, number] | null {
-  const parts = v.replace(/^v/, '').split('-')[0].split('.').map(Number);
-  if (parts.length < 3 || parts.some(isNaN)) return null;
-  return [parts[0], parts[1], parts[2]];
-}
-
-/** Returns true if `a` is strictly newer than `b`. */
-function isNewerVersion(a: string, b: string): boolean {
-  const va = parseSemver(a);
-  const vb = parseSemver(b);
-  if (!va || !vb) return false;
-  const cmp = va[0] - vb[0] || va[1] - vb[1] || va[2] - vb[2];
-  return cmp > 0;
-}
+const isNewerVersion = (a: string, b: string) => (compareSemver(a, b, 3) ?? 0) > 0;
 
 /** Check if version satisfies a simple range like ">=1.7.0". */
 function satisfiesRange(version: string, range: string): boolean {
   const match = range.match(/^(>=?)\s*(\S+)$/);
   if (!match) return true; // Unknown range format — don't block
-  const [, op, rangeVer] = match;
-  const v = parseSemver(version);
-  const r = parseSemver(rangeVer);
-  if (!v || !r) return true;
-  const cmp = v[0] - r[0] || v[1] - r[1] || v[2] - r[2];
-  return op === '>=' ? cmp >= 0 : cmp > 0;
+  const cmp = compareSemver(version, match[2], 3);
+  if (cmp === null) return true;
+  return match[1] === '>=' ? cmp >= 0 : cmp > 0;
 }
 
 export type DoctorOptions = {
