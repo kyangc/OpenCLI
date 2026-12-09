@@ -14,6 +14,13 @@ const SENSITIVE_HEADER_NAMES = new Set([
 const SENSITIVE_FIELD_PATTERN = /(password|passwd|pwd|token|secret|authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?id|csrf|xsrf)/i;
 const SENSITIVE_URL_PARAMS = /([?&#])(token|key|secret|password|passwd|auth|access_token|refresh_token|id_token|api_key|apikey|session_id|csrf|csrf_token|xsrf|xsrf_token|xsec_token)=[^&#]*/gi;
 const SENSITIVE_URL_USERINFO = /([a-zA-Z][a-zA-Z\d+.-]*:\/\/[^/:@#?\s]+:)[^@/?#\s]+(@)/g;
+const REDACT_TEXT_QUICK_RE = /bearer|passw|pwd|token|secret|api[_-]?key|apikey|csrf|session[_-]?id|cookie|eyJ/i;
+const BEARER_RE = /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
+const QUOTED_SECRET_RE = /(["'])(password|passwd|pwd|token|secret|api_key|apikey|apiKey|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|xsec_token|csrf_token|csrfToken|session_id|sessionId)\1\s*:\s*(["'])(.*?)\3/gi;
+const KV_SECRET_RE = /(token|secret|password|api_key|apikey|apiKey|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|xsec_token|csrf_token|csrfToken|session_id|sessionId)[=:]\s*['"]?[^'"\s,;}&]+['"]?/gi;
+const HEADER_COOKIE_RE = /(\b(?:set-)?cookie\s*:\s*)[^\r\n]+/gi;
+const PARAM_COOKIE_RE = /(\bcookie\s*=\s*)[^\r\n;]+/gi;
+const JWT_RE = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 
 export interface RedactionOptions {
   allowlist?: string[];
@@ -24,9 +31,10 @@ export interface RedactionOptions {
 }
 
 export function redactUrl(url: string): string {
-  return url
-    .replace(SENSITIVE_URL_USERINFO, '$1[REDACTED]$2')
-    .replace(SENSITIVE_URL_PARAMS, '$1$2=[REDACTED]');
+  let out = url;
+  if (out.includes('@')) out = out.replace(SENSITIVE_URL_USERINFO, '$1[REDACTED]$2');
+  if (out.includes('=')) out = out.replace(SENSITIVE_URL_PARAMS, '$1$2=[REDACTED]');
+  return out;
 }
 
 export function redactHeaders(
@@ -57,13 +65,16 @@ export function redactHeaders(
 
 export function redactText(text: string, opts: RedactionOptions = {}): string {
   const max = opts.maxStringLength ?? 50_000;
-  let out = text
-    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/(["'])(password|passwd|pwd|token|secret|api_key|apikey|apiKey|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|xsec_token|csrf_token|csrfToken|session_id|sessionId)\1\s*:\s*(["'])(.*?)\3/gi, '$1$2$1:$3[REDACTED]$3')
-    .replace(/(token|secret|password|api_key|apikey|apiKey|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|xsec_token|csrf_token|csrfToken|session_id|sessionId)[=:]\s*['"]?[^'"\s,;}&]+['"]?/gi, '$1=[REDACTED]')
-    .replace(/(\b(?:set-)?cookie\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]')
-    .replace(/(\bcookie\s*=\s*)[^\r\n;]+/gi, '$1[REDACTED]')
-    .replace(/eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED_JWT]');
+  let out = text;
+  if (REDACT_TEXT_QUICK_RE.test(text)) {
+    out = text
+      .replace(BEARER_RE, 'Bearer [REDACTED]')
+      .replace(QUOTED_SECRET_RE, '$1$2$1:$3[REDACTED]$3')
+      .replace(KV_SECRET_RE, '$1=[REDACTED]')
+      .replace(HEADER_COOKIE_RE, '$1[REDACTED]')
+      .replace(PARAM_COOKIE_RE, '$1[REDACTED]')
+      .replace(JWT_RE, '[REDACTED_JWT]');
+  }
   if (out.length > max) out = out.slice(0, max) + `\n...[truncated, ${out.length - max} chars omitted]`;
   return out;
 }

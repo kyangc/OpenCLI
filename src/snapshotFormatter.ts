@@ -46,18 +46,10 @@ const CONTAINER_ROLES = new Set([
 // Decorator / separator text that adds no semantic value
 const DECORATOR_TEXT = new Set(['•', '·', '|', '—', '-', '/', '\\']);
 
-// Ad-related URL patterns
-const AD_URL_PATTERNS = [
-  'googleadservices.com/pagead/',
-  'alb.reddit.com/cr?',
-  'doubleclick.net/',
-  'cm.bilibili.com/cm/api/fees/',
-];
-
-// Boilerplate button labels to filter (back-to-top, etc.)
-const BOILERPLATE_LABELS = [
-  '回到顶部', 'back to top', 'scroll to top', 'go to top',
-];
+// Ad-related & boilerplate patterns (precompiled)
+const AD_TEXT_RE = /sponsored|advertisement|广告/i;
+const AD_URL_RE = /googleadservices\.com\/pagead\/|alb\.reddit\.com\/cr\?|doubleclick\.net\/|cm\.bilibili\.com\/cm\/api\/fees\//;
+const BOILERPLATE_RE = /回到顶部|back to top|scroll to top|go to top/i;
 
 /**
  * Parse role and text from a trimmed snapshot line.
@@ -106,6 +98,9 @@ function parseLine(trimmed: string): { role: string; text: string; hasText: bool
  * Handles both double-quoted and outer single-quoted lines.
  */
 function stripAnnotations(content: string): string {
+  if (!content.includes('[') && !content.startsWith("'")) {
+    return content.includes('  ') ? content.replace(/\s{2,}/g, ' ').trim() : content.trim();
+  }
   // Unwrap outer single quotes first
   let line = content;
   if (line.startsWith("'") && (line.endsWith("':") || line.endsWith("'"))) {
@@ -122,9 +117,7 @@ function stripAnnotations(content: string): string {
     // Only strip annotations from non-quoted parts (even indices)
     parts[i] = parts[i].replace(/\s*\[[^\]]*\]/g, '');
   }
-  let result = parts.join('"').replace(/\s{2,}/g, ' ').trim();
-
-  return result;
+  return parts.join('"').replace(/\s{2,}/g, ' ').trim();
 }
 
 /**
@@ -145,22 +138,15 @@ function isDecoratorText(text: string): boolean {
  * Check if a node is ad-related based on its text content.
  */
 function isAdNode(text: string, trailingText: string): boolean {
-  const t = (text + ' ' + trailingText).toLowerCase();
-  if (t.includes('sponsored') || t.includes('advertisement')) return true;
-  if (t.includes('广告')) return true;
-  // Check for ad tracking URLs in the label
-  for (const pattern of AD_URL_PATTERNS) {
-    if (text.includes(pattern) || trailingText.includes(pattern)) return true;
-  }
-  return false;
+  return AD_TEXT_RE.test(text) || AD_TEXT_RE.test(trailingText)
+    || AD_URL_RE.test(text) || AD_URL_RE.test(trailingText);
 }
 
 /**
  * Check if a node is boilerplate UI (back-to-top, etc.)
  */
 function isBoilerplateNode(text: string): boolean {
-  const t = text.toLowerCase();
-  return BOILERPLATE_LABELS.some(label => t.includes(label));
+  return BOILERPLATE_RE.test(text);
 }
 
 /**
@@ -249,17 +235,25 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
     parsed.push({ depth, content, role, text, trailingText, isInteractive, isLandmark });
   }
 
-  // === Pass 2: Deduplicate (merged: generic/text parent match + heading+link + nested links) ===
+  // === Pass 2: Deduplicate (O(N) monotonic parent stack + heading/link + nested links) ===
   const deduped: Entry[] = [];
+  const depthStack: Entry[] = [];
+  const pushDeduped = (kept: Entry) => {
+    deduped.push(kept);
+    while (depthStack.length > 0 && depthStack[depthStack.length - 1].depth >= kept.depth) {
+      depthStack.pop();
+    }
+    depthStack.push(kept);
+  };
   for (let i = 0; i < parsed.length; i++) {
     const entry = parsed[i];
 
     // Dedup: generic/text child matching parent label
     if (entry.role === 'generic' || entry.role === 'text') {
       let parent: Entry | undefined;
-      for (let j = deduped.length - 1; j >= 0; j--) {
-        if (deduped[j].depth < entry.depth) { parent = deduped[j]; break; }
-        if (deduped[j].depth === entry.depth) break;
+      for (let j = depthStack.length - 1; j >= 0; j--) {
+        if (depthStack[j].depth < entry.depth) { parent = depthStack[j]; break; }
+        if (depthStack[j].depth === entry.depth) break;
       }
       if (parent) {
         const childText = entry.trailingText || entry.text;
@@ -271,7 +265,7 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
     if (entry.role === 'heading' && entry.text) {
       const next = parsed[i + 1];
       if (next && next.role === 'link' && next.text === entry.text && next.depth === entry.depth + 1) {
-        deduped.push(entry);
+        pushDeduped(entry);
         i++; // skip the link, preserve its children
         continue;
       }
@@ -285,66 +279,40 @@ export function formatSnapshot(raw: string, opts: SnapshotOptions = {}): string 
       }
     }
 
-    deduped.push(entry);
+    pushDeduped(entry);
   }
 
-  // === Pass 3: Iteratively prune empty containers (bottom-up) ===
-  let current = deduped;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const next: Entry[] = [];
-    for (let i = 0; i < current.length; i++) {
-      const entry = current[i];
-      if (CONTAINER_ROLES.has(entry.role) && !entry.text && !entry.trailingText) {
-        let hasChildren = false;
-        for (let j = i + 1; j < current.length; j++) {
-          if (current[j].depth <= entry.depth) break;
-          if (current[j].depth > entry.depth) { hasChildren = true; break; }
-        }
-        if (!hasChildren) { changed = true; continue; }
-      }
-      next.push(entry);
+  // === Pass 3: O(N) reverse prune of empty containers ===
+  const current: Entry[] = [];
+  for (let i = deduped.length - 1; i >= 0; i--) {
+    const entry = deduped[i];
+    if (CONTAINER_ROLES.has(entry.role) && !entry.text && !entry.trailingText) {
+      const nextKept = current[current.length - 1];
+      if (!nextKept || nextKept.depth <= entry.depth) continue;
     }
-    current = next;
+    current.push(entry);
   }
+  current.reverse();
 
-  // === Pass 4: Collapse single-child containers ===
+  // === Pass 4: O(N) collapse of single-child containers ===
   const collapsed: Entry[] = [];
   for (let i = 0; i < current.length; i++) {
     const entry = current[i];
 
     if (CONTAINER_ROLES.has(entry.role) && !entry.text && !entry.trailingText) {
-      let childCount = 0;
-      let childIdx = -1;
-      for (let j = i + 1; j < current.length; j++) {
-        if (current[j].depth <= entry.depth) break;
-        if (current[j].depth === entry.depth + 1) {
-          childCount++;
-          if (childCount === 1) childIdx = j;
-        }
-      }
-
-      if (childCount === 1 && childIdx !== -1) {
-        const child = current[childIdx];
-        let hasGrandchildren = false;
-        for (let j = childIdx + 1; j < current.length; j++) {
-          if (current[j].depth <= child.depth) break;
-          if (current[j].depth > child.depth) { hasGrandchildren = true; break; }
-        }
-
-        if (!hasGrandchildren && childIdx === i + 1) {
-          collapsed.push({
-            ...entry,
-            content: entry.content.replace(/:$/, '') + ' > ' + child.content,
-            role: child.role,
-            text: child.text,
-            trailingText: child.trailingText,
-            isInteractive: child.isInteractive,
-          });
-          i++;
-          continue;
-        }
+      const next = current[i + 1];
+      const afterNext = current[i + 2];
+      if (next && next.depth === entry.depth + 1 && (!afterNext || afterNext.depth <= entry.depth)) {
+        collapsed.push({
+          ...entry,
+          content: entry.content.replace(/:$/, '') + ' > ' + next.content,
+          role: next.role,
+          text: next.text,
+          trailingText: next.trailingText,
+          isInteractive: next.isInteractive,
+        });
+        i++;
+        continue;
       }
     }
 

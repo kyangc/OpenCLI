@@ -2,10 +2,26 @@
  * Output formatting: table, JSON, Markdown, CSV, YAML.
  */
 
+import { createRequire } from 'node:module';
 import { emitResult } from './command-output.js';
-import Table from 'cli-table3';
-import yaml from 'js-yaml';
+import type Table from 'cli-table3';
+import type yaml from 'js-yaml';
 import { normalizeOutputFormat } from './output-format.js';
+
+const require = createRequire(import.meta.url);
+let _Table: typeof Table | undefined;
+let _yaml: typeof yaml | undefined;
+function getTable(): typeof Table {
+  if (!_Table) {
+    const mod = require('cli-table3') as typeof Table & { default?: typeof Table };
+    _Table = mod.default ?? mod;
+  }
+  return _Table;
+}
+function getYaml(): typeof yaml {
+  if (!_yaml) _yaml = require('js-yaml') as typeof yaml;
+  return _yaml;
+}
 
 export interface RenderOptions {
   fmt?: string;
@@ -52,7 +68,8 @@ function renderTable(data: unknown, opts: RenderOptions): void {
   const columns = resolveColumns(rows, opts);
 
   const header = columns.map(c => capitalize(c));
-  const table = new Table({
+  const TableCtor = getTable();
+  const table = new TableCtor({
     head: [...header],
     style: { head: [], border: [] },
     wordWrap: true,
@@ -149,7 +166,7 @@ function renderCsv(data: unknown, opts: RenderOptions): void {
 }
 
 function renderYaml(data: unknown): void {
-  console.log(yaml.dump(data, { sortKeys: false, lineWidth: 120, noRefs: true }));
+  console.log(getYaml().dump(data, { sortKeys: false, lineWidth: 120, noRefs: true }));
 }
 
 function capitalize(s: string): string {

@@ -3,9 +3,11 @@
  */
 
 import type { IPage } from '../../types.js';
-import { render, evalExpr } from '../template.js';
+import { render, evalExpr, type RenderContext } from '../template.js';
 
 import { isRecord } from '../../utils.js';
+
+const NUMERIC_COLLATOR = new Intl.Collator(undefined, { numeric: true });
 
 export async function stepSelect(_page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {
   const pathStr = String(render(params, { args, data }));
@@ -34,16 +36,20 @@ export async function stepMap(_page: IPage | null, params: unknown, data: unknow
 
   let items: unknown[] = Array.isArray(source) ? source : [source];
   if (isRecord(source) && Array.isArray(source.data)) items = source.data;
-  const result: Array<Record<string, unknown>> = [];
-  const templateParams = isRecord(params) ? params : {};
+  const fieldEntries = isRecord(params)
+    ? Object.entries(params).filter(([key]) => key !== 'select')
+    : [];
+  const result = new Array<Record<string, unknown>>(items.length);
+  const ctx: RenderContext = { args, data: source, root: data, item: undefined, index: 0 };
   for (let i = 0; i < items.length; i++) {
-    const item = items[i];
+    ctx.item = items[i];
+    ctx.index = i;
     const row: Record<string, unknown> = {};
-    for (const [key, template] of Object.entries(templateParams)) {
-      if (key === 'select') continue;
-      row[key] = render(template, { args, data: source, root: data, item, index: i });
+    for (let j = 0; j < fieldEntries.length; j++) {
+      const [key, template] = fieldEntries[j];
+      row[key] = render(template, ctx);
     }
-    result.push(row);
+    result[i] = row;
   }
   return result;
 }
@@ -69,16 +75,32 @@ export async function stepSort(_page: IPage | null, params: unknown, data: unkno
   if (!Array.isArray(data)) return data;
   const key = isRecord(params) ? String(params.by ?? '') : String(params);
   const reverse = isRecord(params) ? params.order === 'desc' : false;
-  return [...data].sort((a, b) => {
-    const left = isRecord(a) ? a[key] : undefined;
-    const right = isRecord(b) ? b[key] : undefined;
-    const leftNum = parseFiniteSortNumber(left);
-    const rightNum = parseFiniteSortNumber(right);
-    const cmp = (leftNum !== null && rightNum !== null)
-      ? (leftNum < rightNum ? -1 : leftNum > rightNum ? 1 : 0)
-      : String(left ?? '').localeCompare(String(right ?? ''), undefined, { numeric: true });
+  const len = data.length;
+  const decorated = new Array<{ item: unknown; num: number | null; str: string }>(len);
+  let allNumeric = true;
+  for (let i = 0; i < len; i++) {
+    const item = data[i];
+    const raw = isRecord(item) ? item[key] : undefined;
+    const num = parseFiniteSortNumber(raw);
+    if (num === null) allNumeric = false;
+    decorated[i] = { item, num, str: allNumeric ? '' : String(raw ?? '') };
+  }
+  if (!allNumeric) {
+    // Backfill strings for earlier numeric elements only if at least one non-numeric element existed.
+    for (let i = 0; i < len; i++) {
+      if (decorated[i].num !== null) {
+        const item = decorated[i].item;
+        decorated[i].str = String(isRecord(item) ? item[key] : '');
+      }
+    }
+  }
+  decorated.sort((a, b) => {
+    const cmp = (a.num !== null && b.num !== null)
+      ? (a.num < b.num ? -1 : a.num > b.num ? 1 : 0)
+      : NUMERIC_COLLATOR.compare(a.str, b.str);
     return reverse ? -cmp : cmp;
   });
+  return decorated.map((d) => d.item);
 }
 
 export async function stepLimit(_page: IPage | null, params: unknown, data: unknown, args: Record<string, unknown>): Promise<unknown> {

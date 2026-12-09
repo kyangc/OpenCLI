@@ -1,6 +1,14 @@
+import { createRequire } from 'node:module';
 import { Command, type Argument as CommanderArgument, type Option as CommanderOption } from 'commander';
-import yaml from 'js-yaml';
+import type yaml from 'js-yaml';
 import { OUTPUT_FORMATS } from './output-format.js';
+
+const require = createRequire(import.meta.url);
+let _yaml: typeof yaml | undefined;
+function getYaml(): typeof yaml {
+  if (!_yaml) _yaml = require('js-yaml') as typeof yaml;
+  return _yaml;
+}
 import type { Arg, CliCommand } from './registry.js';
 import { fullName } from './registry.js';
 import { formatCommandExample } from './serialization.js';
@@ -101,7 +109,7 @@ export function getRequestedHelpFormat(argv: readonly string[] = process.argv): 
 
 export function renderStructuredHelp(data: unknown, format: StructuredHelpFormat): string {
   if (format === 'json') return `${JSON.stringify(data, null, 2)}\n`;
-  return yaml.dump(data, { sortKeys: false, lineWidth: 120, noRefs: true });
+  return getYaml().dump(data, { sortKeys: false, lineWidth: 120, noRefs: true });
 }
 
 export function wrapCommaList(

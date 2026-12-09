@@ -94,13 +94,23 @@ if (getCompIdx !== -1) {
 // ── Full startup path ───────────────────────────────────────────────────
 // Dynamic imports: these are deferred so the fast path above never pays the cost.
 try {
-  const { discoverClisWithOptions, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters } = await import('./discovery.js');
-  const { getCompletions } = await import('./completion.js');
-  const { runCli } = await import('./cli.js');
-  const { emitHook } = await import('./hooks.js');
-  const { installNodeNetwork } = await import('./node-network.js');
-  const { registerUpdateNoticeOnExit, checkForUpdateBackground } = await import('./update-check.js');
-  const { getRegistry } = await import('./registry.js');
+  const [
+    { discoverClisWithOptions, discoverPlugins, ensureUserCliCompatShims, ensureUserAdapters },
+    { runCli },
+    { emitHook },
+    { installNodeNetwork },
+    { registerUpdateNoticeOnExit, checkForUpdateBackground },
+    { getRegistry },
+    { escapeLeadingDashPositional },
+  ] = await Promise.all([
+    import('./discovery.js'),
+    import('./cli.js'),
+    import('./hooks.js'),
+    import('./node-network.js'),
+    import('./update-check.js'),
+    import('./registry.js'),
+    import('./cli-argv-preprocess.js'),
+  ]);
 
   installNodeNetwork();
 
@@ -135,6 +145,7 @@ try {
 
   // ── Fallback completion: manifest unavailable, use full registry ─────────
   if (getCompIdx !== -1) {
+    const { getCompletions } = await import('./completion.js');
     const rest = process.argv.slice(getCompIdx + 1);
     let cursor: number | undefined;
     const words: string[] = [];
@@ -153,7 +164,6 @@ try {
   }
 
   // Preserve literal leading-dash adapter arguments; browser options are parsed by Commander.
-  const { escapeLeadingDashPositional } = await import('./cli-argv-preprocess.js');
   const registeredCommands = [...new Set(getRegistry().values())];
   if (registeredCommands.length > 0) {
     process.argv.splice(2, process.argv.length - 2,

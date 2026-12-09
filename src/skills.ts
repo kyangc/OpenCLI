@@ -1,7 +1,15 @@
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import yaml from 'js-yaml';
+import type yaml from 'js-yaml';
+
+const require = createRequire(import.meta.url);
+let _yaml: typeof yaml | undefined;
+function getYaml(): typeof yaml {
+  if (!_yaml) _yaml = require('js-yaml') as typeof yaml;
+  return _yaml;
+}
 import { ArgumentError } from './errors.js';
 import { findPackageRoot } from './package-paths.js';
 
@@ -114,7 +122,7 @@ function parseFrontmatter(content: string): SkillFrontmatter {
   const end = content.indexOf('\n---', 4);
   if (end < 0) return {};
   try {
-    const parsed = yaml.load(content.slice(4, end));
+    const parsed = getYaml().load(content.slice(4, end));
     return parsed && typeof parsed === 'object' ? parsed as SkillFrontmatter : {};
   } catch {
     return parseLooseFrontmatter(content.slice(4, end));

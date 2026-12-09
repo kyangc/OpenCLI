@@ -9,10 +9,11 @@
  */
 
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import yaml from 'js-yaml';
+import type yaml from 'js-yaml';
 import { type CliCommand, type InternalCliCommand, Strategy, getRegistry, registerCommand } from './registry.js';
 import { getErrorMessage } from './errors.js';
 import { log } from './logger.js';
@@ -35,6 +36,12 @@ const RELATIVE_REEXPORT_OR_IMPORT_RE = /\b(?:import|export)\b[^;'"]*?\bfrom\s*['
 const YAML_ADAPTER_EXT_RE = /\.ya?ml$/i;
 const warnedYamlAdapterPaths = new Set<string>();
 const cliModuleLoadResults = new Map<string, Promise<boolean>>();
+const require = createRequire(import.meta.url);
+let _yaml: typeof yaml | undefined;
+function getYaml(): typeof yaml {
+  if (!_yaml) _yaml = require('js-yaml') as typeof yaml;
+  return _yaml;
+}
 
 export interface DiscoverClisOptions {
   skipYamlWarnings?: boolean;
@@ -127,13 +134,14 @@ export async function discoverClisWithOptions(
     const manifestPath = getCliManifestPath(dir);
     try {
       await fs.promises.access(manifestPath);
-      const loaded = await loadFromManifest(manifestPath, dir);
-      if (loaded) {
-        if (!opts.skipYamlWarnings) {
-          await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles);
+        const collectFiles = !opts.skipYamlWarnings;
+        const loaded = await loadFromManifest(manifestPath, dir, collectFiles);
+        if (loaded) {
+          if (collectFiles) {
+            await warnIgnoredYamlAdaptersInCliRoot(dir, loaded.manifestFiles);
+          }
+          continue; // Skip filesystem scan only when manifest is usable
         }
-        continue; // Skip filesystem scan only when manifest is usable
-      }
     } catch {
       // Fall through to filesystem scan
     }
@@ -141,8 +149,8 @@ export async function discoverClisWithOptions(
   }
 }
 
-function registerManifestEntry(entry: ManifestEntry, clisDir: string): string {
-  const modulePath = path.resolve(clisDir, entry.modulePath!);
+function registerManifestEntry(entry: ManifestEntry, resolvedClisDir: string): string {
+  const modulePath = path.resolve(resolvedClisDir, entry.modulePath!);
   const cmd: InternalCliCommand = {
     site: entry.site,
     name: entry.name,
@@ -157,7 +165,7 @@ function registerManifestEntry(entry: ManifestEntry, clisDir: string): string {
     columns: entry.columns,
     defaultFormat: entry.defaultFormat,
     pipeline: entry.pipeline,
-    source: entry.sourceFile ? path.resolve(clisDir, entry.sourceFile) : modulePath,
+    source: entry.sourceFile ? path.resolve(resolvedClisDir, entry.sourceFile) : modulePath,
     navigateBefore: entry.navigateBefore,
     siteSession: entry.siteSession,
     defaultWindowMode: entry.defaultWindowMode,
@@ -173,16 +181,23 @@ function registerManifestEntry(entry: ManifestEntry, clisDir: string): string {
  * Fast-path: register commands from pre-compiled manifest.
  * TS modules are deferred — loaded lazily on first execution.
  */
-async function loadFromManifest(manifestPath: string, clisDir: string): Promise<{ manifestFiles: Set<string> } | null> {
+async function loadFromManifest(
+  manifestPath: string,
+  clisDir: string,
+  collectManifestFiles: boolean = true,
+): Promise<{ manifestFiles: Set<string> } | null> {
   try {
     const raw = await fs.promises.readFile(manifestPath, 'utf-8');
     const manifest = JSON.parse(raw) as ManifestEntry[];
+    const resolvedClisDir = path.resolve(clisDir);
     const manifestFiles = new Set<string>();
     for (const entry of manifest) {
       if (!entry.modulePath) continue;
-      const modulePath = registerManifestEntry(entry, clisDir);
-      manifestFiles.add(modulePath);
-      if (entry.sourceFile) manifestFiles.add(path.resolve(clisDir, entry.sourceFile));
+      const modulePath = registerManifestEntry(entry, resolvedClisDir);
+      if (collectManifestFiles) {
+        manifestFiles.add(modulePath);
+        if (entry.sourceFile) manifestFiles.add(path.resolve(resolvedClisDir, entry.sourceFile));
+      }
     }
     return { manifestFiles };
   } catch (err) {
@@ -681,7 +696,7 @@ async function isLikelyYamlAdapter(filePath: string, pluginMode: boolean): Promi
 
   let parsed: unknown;
   try {
-    parsed = yaml.load(source);
+    parsed = getYaml().load(source);
   } catch {
     return !pluginMode;
   }
