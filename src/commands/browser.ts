@@ -6,7 +6,7 @@ import { getOpenCliCacheDir } from '../config-paths.js';
 import { DEFAULT_BROWSER_CONNECT_TIMEOUT } from '../browser/config.js';
 import { bindTab, BrowserCommandError, sendCommand } from '../browser/daemon-client.js';
 import { fetchDaemonStatus, type DaemonSessionActivity } from '../browser/daemon-transport.js';
-import { buildFindJs, buildSemanticFindJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
+import { buildFindJs, buildSemanticFindJs, buildSemanticLocatorWaitJs, isFindError, type FindError, type FindResult, type SemanticFindOptions } from '../browser/find.js';
 import { buildHtmlTreeJs, type HtmlTreeResult } from '../browser/html-tree.js';
 import { DEFAULT_TTL_MS, findEntry, loadNetworkCache, saveNetworkCache, type CachedNetworkEntry } from '../browser/network-cache.js';
 import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
@@ -1045,7 +1045,12 @@ export function registerBrowserCommands(program: Command): Command {
           : 'Missing target. Pass a numeric ref/CSS selector, or semantic flags like --role button --name Submit.',
       });
     }
-    const result = await page.evaluate(buildSemanticFindJs({ ...locator, limit: 6 })) as FindResult | FindError;
+    const result = await page.evaluate(buildSemanticLocatorWaitJs({
+      ...locator,
+      limit: 6,
+      timeoutMs: 8_000,
+      requireUnique: mode === 'write',
+    })) as FindResult | FindError;
     if (isFindError(result)) throw new StructuredBrowserFailure(result.error as unknown as Record<string, unknown>);
     if (mode === 'write' && result.matches_n !== 1) {
       throw new StructuredBrowserFailure({
@@ -1267,20 +1272,34 @@ export function registerBrowserCommands(program: Command): Command {
     }));
   }
 
-  registerTargetCommand(
-    'click',
-    'Click element — JSON envelope {clicked, target, matches_n}',
-    'When <target> is a multi-match CSS selector, pick the nth match (0-based)',
-    async (page, resolvedTarget, resolveOpts) => {
-      const { matches_n, match_level, click_method, hit, retargeted } = await page.click(resolvedTarget, resolveOpts);
+  addBrowserTabOption(
+    addSemanticLocatorOptions(browser.command('click'))
+      .argument('[target]', 'Numeric ref (from browser state / find), CSS selector, or omit when using --role/--name/etc.')
+      .option('--nth <n>', 'When <target> is a multi-match CSS selector, pick the nth match (0-based)')
+      .description('Click element — JSON envelope {clicked, target, matches_n}'),
+  )
+    .action(browserAction(async (page, target, opts) => {
+      const locator = semanticLocatorFromOptions(opts ?? {});
+      if (locator && (target == null || String(target).trim() === '') && opts?.nth == null && typeof page.locatorClick === 'function') {
+        const { matches_n, match_level, click_method } = await page.locatorClick(locator);
+        emitResult({
+          clicked: true,
+          locator,
+          matches_n,
+          match_level,
+          ...(click_method && { click_method }),
+        });
+        return;
+      }
+      const { target: resolvedTarget } = await resolveTargetFromLocatorOrExplicit(page, target, opts ?? {}, 'write');
+      const { matches_n, match_level, click_method, hit, retargeted } = await page.click(resolvedTarget, resolveNthOpts(opts?.nth));
       emitResult({
         clicked: true, target: resolvedTarget, matches_n, match_level,
         ...(click_method && { click_method }),
         ...(hit && { hit }),
         ...(retargeted && { retargeted }),
       });
-    },
-  );
+    }));
 
   registerTargetCommand(
     'hover',
