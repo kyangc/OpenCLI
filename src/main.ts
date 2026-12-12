@@ -126,16 +126,33 @@ try {
   const cacheDir = getOpenCliCacheDir();
   const userCacheFile = path.join(cacheDir, 'user-cli-manifest.json');
   const pluginCacheFile = path.join(cacheDir, 'plugin-cli-manifest.json');
+  const registry = getRegistry();
   if (skipUserDiscovery) {
     await discoverClisWithOptions([BUILTIN_CLIS], { skipYamlWarnings: true });
+    for (const cmd of registry.values()) cmd.origin ??= 'builtin';
   } else {
     const [, ,] = await Promise.all([
       ensureUserCliCompatShims(),
       ensureUserAdapters(),
       discoverClisWithOptions([BUILTIN_CLIS], { skipYamlWarnings: true }),
     ]);
+    const builtinSnapshot = new Map(registry.entries());
+    for (const cmd of builtinSnapshot.values()) cmd.origin ??= 'builtin';
+
     await discoverClisWithOptions([USER_CLIS], { cacheFile: userCacheFile });
+    for (const [key, cmd] of registry.entries()) {
+      if (builtinSnapshot.get(key) !== cmd) {
+        cmd.origin = builtinSnapshot.has(key) ? 'override' : 'user';
+      }
+    }
+
+    const beforePlugins = new Map(registry.entries());
     await discoverPlugins(undefined, { cacheFile: pluginCacheFile });
+    for (const [key, cmd] of registry.entries()) {
+      if (beforePlugins.get(key) !== cmd) {
+        cmd.origin = 'plugin';
+      }
+    }
   }
 
   // Register exit hook: notice appears after command output (same as npm/gh/yarn)
