@@ -2,6 +2,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+if (process.env.npm_config_ignore_scripts === 'true') {
+  process.exit(0);
+}
+
 if (!fs.existsSync(path.join(process.cwd(), 'src'))) {
   process.exit(0);
 }

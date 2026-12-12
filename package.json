@@ -1,10 +1,10 @@
 {
   "name": "@jackwener/opencli",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "private": true,
   "opencliFork": {
-    "release": "kyangc-v3.2.0",
-    "upstreamVersion": "2.0.3"
+    "release": "kyangc-v3.3.0",
+    "upstreamVersion": "2.1.0"
   },
   "description": "Make any website your CLI. AI-powered.",
   "engines": {
